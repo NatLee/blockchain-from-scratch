@@ -82,12 +82,14 @@ hellp 11111101110101110101100001011110
 
 <!-- solution -->
 ```rust
-pub fn find_nonce(message: &str, zeros: usize) -> (u64, String) {
+pub fn find_nonce(message: &str, zeros: usize) -> Option<(u64, String)> {
+    if zeros > HASH_LEN * 2 {
+        return None;
+    }
     let prefix = "0".repeat(zeros);
-    (0u64..)
+    (0..=u64::MAX)
         .map(|nonce| (nonce, sha256_hex(format!("{message}{nonce}").as_bytes())))
         .find(|(_, hash)| hash.starts_with(&prefix))
-        .expect("an infinite range always finds one eventually")
 }
 ```
 

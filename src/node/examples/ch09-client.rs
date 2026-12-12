@@ -31,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = reqwest::Client::new();
 
     // 這次執行用的單位金鑰。真的單位會把私鑰好好存起來，每次都用同一把。
-    let unit = Wallet::generate();
+    let unit = Wallet::generate()?;
     println!("單位 {unit_name} 的公鑰：{}", unit.address());
 
     let key: Value = client

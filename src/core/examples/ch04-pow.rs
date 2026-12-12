@@ -9,7 +9,7 @@ use blockchain_from_scratch::chain::Blockchain;
 use blockchain_from_scratch::params::ChainParams;
 use blockchain_from_scratch::pow::mine;
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("== 難度每加 1，平均要試的次數就變兩倍 ==");
     for difficulty in [4, 8, 12, 16, 20] {
         let block = Block::new(
@@ -18,7 +18,7 @@ fn main() {
             1_700_000_000_000,
             difficulty,
             "挖礦".to_string(),
-        );
+        )?;
         let started = Instant::now();
         let (mined, attempts) = mine(block);
         println!(
@@ -38,13 +38,13 @@ fn main() {
         adjustment_interval: 5,
         block_reward: 50,
     };
-    let mut chain: Blockchain<String> = Blockchain::new(params);
+    let mut chain: Blockchain<String> = Blockchain::new(params)?;
     // 模擬時間：每 100 毫秒就出一個區塊，比目標的 1 秒快 10 倍。
     let mut time = 1_700_000_000_000;
     for _ in 0..20 {
         time += 100;
-        let (block, _) = mine(chain.next_block(time, String::new()));
-        chain.push(block).expect("mined on our own tip");
+        let (block, _) = mine(chain.next_block(time, String::new())?);
+        chain.push(block)?;
     }
     let difficulties: Vec<u32> = chain.blocks()[1..]
         .iter()
@@ -52,4 +52,5 @@ fn main() {
         .collect();
     println!("每個區塊的難度：{difficulties:?}");
     println!("累積工作量：約 {} 次雜湊", chain.total_work());
+    Ok(())
 }

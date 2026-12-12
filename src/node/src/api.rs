@@ -116,20 +116,24 @@ async fn root(
             let peers = state.peer_addresses();
             let info = state.with_node(|node| {
                 let chain = node.chain();
-                NodeInfo {
+                let latest = chain.latest()?;
+                Ok::<_, blockchain_from_scratch::chain::BlockError>(NodeInfo {
                     name: "blockchain-from-scratch node",
                     address: node.address(),
-                    height: chain.latest().header.index,
-                    latest_hash: chain.latest().hash.clone(),
+                    height: latest.header.index,
+                    latest_hash: latest.hash.clone(),
                     next_difficulty: chain.next_difficulty(),
                     // u128 超過 JSON 數字能精確表示的範圍，用字串。
                     total_work: chain.total_work().to_string(),
                     pool_size: node.mempool().len(),
                     peers,
                     params: chain.params().clone(),
-                }
+                })
             });
-            Json(info).into_response()
+            match info {
+                Ok(info) => Json(info).into_response(),
+                Err(e) => failure(StatusCode::INTERNAL_SERVER_ERROR, e),
+            }
         }
     }
 }
@@ -216,7 +220,7 @@ async fn mine_block(State(state): State<Arc<AppState>>) -> AppJson {
         Ok(template) => template,
         // 原本的 API 在 pool 是空的時候回 200 加 status false，這裡照舊。
         Err(e @ MineError::EmptyPool) => return failure(StatusCode::OK, e),
-        Err(e) => return failure(StatusCode::CONFLICT, e),
+        Err(e) => return failure(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     // `spawn_blocking`：挖礦是一直算、不會停下來等的工作，放到專門的執行緒，免得卡住其他 async task。
     let Ok((block, _attempts)) = tokio::task::spawn_blocking(move || pow::mine(template)).await

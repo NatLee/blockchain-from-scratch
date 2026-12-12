@@ -111,14 +111,16 @@ pub fn rewrite_history(
     blocks: &[Block<String>],
     index: usize,
     data: &str,
-) -> Vec<Block<String>> {
+) -> Result<Vec<Block<String>>, Box<dyn std::error::Error>> {
     let mut forged = blocks.to_vec();
-    forged[index].data = data.to_string();
-    for i in index..forged.len() {
+    let block = forged.get_mut(index).ok_or("block index out of range")?;
+    block.data = data.to_string();
+    block.rehash()?;
+    for i in index + 1..forged.len() {
         forged[i].header.previous_hash = forged[i - 1].hash.clone();
-        forged[i].rehash();
+        forged[i].rehash()?;
     }
-    forged
+    Ok(forged)
 }
 ```
 

@@ -29,8 +29,8 @@ fn js_error(error: impl Display) -> JsError {
     JsError::new(&error.to_string())
 }
 
-fn to_json<T: Serialize + ?Sized>(value: &T) -> String {
-    serde_json::to_string(value).expect("core types serialize to JSON")
+fn to_json<T: Serialize + ?Sized>(value: &T) -> Result<String, JsError> {
+    serde_json::to_string(value).map_err(js_error)
 }
 
 fn from_json<T: DeserializeOwned>(text: &str) -> Result<T, JsError> {
@@ -79,14 +79,14 @@ pub fn leading_zero_bits(hash_hex: &str) -> Result<u32, JsError> {
 
 /// 預設的網路參數（JSON）。
 #[wasm_bindgen(js_name = defaultParams)]
-pub fn default_params() -> String {
+pub fn default_params() -> Result<String, JsError> {
     to_json(&ChainParams::default())
 }
 
 /// 創世區塊（內容是空字串）。
 #[wasm_bindgen(js_name = genesisBlock)]
-pub fn genesis_block() -> String {
-    to_json(&TextBlock::genesis(String::new()))
+pub fn genesis_block() -> Result<String, JsError> {
+    to_json(&TextBlock::genesis(String::new()).map_err(js_error)?)
 }
 
 /// 接在 `blocks` 後面的新區塊（還沒挖礦）。
@@ -101,21 +101,26 @@ pub fn next_block(
     let params: ChainParams = from_json(params_json)?;
     let latest = blocks.last().ok_or_else(|| js_error("至少要有創世區塊"))?;
     let block = TextBlock::new(
-        latest.header.index + 1,
+        latest
+            .header
+            .index
+            .checked_add(1)
+            .ok_or_else(|| js_error("區塊編號超出範圍"))?,
         latest.hash.clone(),
         to_u64(timestamp).max(latest.header.timestamp),
         pow::next_difficulty(&blocks, &params),
         data.to_string(),
-    );
-    Ok(to_json(&block))
+    )
+    .map_err(js_error)?;
+    to_json(&block)
 }
 
 /// 重新算 `dataHash` 和 `hash`（`nonce` 不變）。網頁上改了內容或 previousHash 之後呼叫。
 #[wasm_bindgen(js_name = rehashBlock)]
 pub fn rehash_block(block_json: &str) -> Result<String, JsError> {
     let mut block: TextBlock = from_json(block_json)?;
-    block.rehash();
-    Ok(to_json(&block))
+    block.rehash().map_err(js_error)?;
+    to_json(&block)
 }
 
 /// 標頭要拿去雜湊的字串。
@@ -134,13 +139,11 @@ pub fn mine_steps(block_json: &str, max_attempts: u32) -> Result<String, JsError
     let (found, attempts) = match pow::try_mine(&mut block.header, u64::from(max_attempts)) {
         Some(hash) => {
             block.hash = hash;
-            (true, block.header.nonce - start + 1)
+            (true, block.header.nonce.wrapping_sub(start) + 1)
         }
-        None => (false, block.header.nonce - start),
+        None => (false, block.header.nonce.wrapping_sub(start)),
     };
-    Ok(to_json(
-        &json!({ "found": found, "block": block, "attempts": attempts }),
-    ))
+    to_json(&json!({ "found": found, "block": block, "attempts": attempts }))
 }
 
 /// 檢查整條鏈，回傳每個區塊的狀態：`{ status: "valid" | "invalid" | "buildsOnInvalid", reason? }`。
@@ -161,7 +164,7 @@ pub fn check_text_chain(blocks_json: &str, params_json: &str) -> Result<String, 
             BlockStatus::BuildsOnInvalid => json!({ "status": "buildsOnInvalid" }),
         })
         .collect();
-    Ok(to_json(&statuses))
+    to_json(&statuses)
 }
 
 #[wasm_bindgen(js_name = nextDifficulty)]
@@ -181,8 +184,8 @@ pub fn block_work(difficulty: u32) -> String {
 
 /// 新錢包：`{ secret, address }`。私鑰只存在這個分頁的記憶體裡，重新整理就不見了。
 #[wasm_bindgen(js_name = generateWallet)]
-pub fn generate_wallet() -> String {
-    let wallet = Wallet::generate();
+pub fn generate_wallet() -> Result<String, JsError> {
+    let wallet = Wallet::generate().map_err(js_error)?;
     to_json(&json!({ "secret": wallet.secret_hex(), "address": wallet.address() }))
 }
 
@@ -194,23 +197,21 @@ pub fn sign_transfer(
     timestamp: f64,
 ) -> Result<String, JsError> {
     let wallet = Wallet::from_secret_hex(secret_hex).map_err(js_error)?;
-    Ok(to_json(&Transaction::transfer(
-        &wallet,
-        to,
-        to_u64(amount),
-        to_u64(timestamp),
-    )))
+    let tx =
+        Transaction::transfer(&wallet, to, to_u64(amount), to_u64(timestamp)).map_err(js_error)?;
+    to_json(&tx)
 }
 
 /// 驗證交易的簽章：`{ ok, error?, id }`。
 #[wasm_bindgen(js_name = verifyTransaction)]
 pub fn verify_transaction(tx_json: &str) -> Result<String, JsError> {
     let tx: Transaction = from_json(tx_json)?;
+    let id = tx.id().map_err(js_error)?;
     let result = match tx.verify_signature() {
-        Ok(()) => json!({ "ok": true, "id": tx.id() }),
-        Err(e) => json!({ "ok": false, "error": e.to_string(), "id": tx.id() }),
+        Ok(()) => json!({ "ok": true, "id": id }),
+        Err(e) => json!({ "ok": false, "error": e.to_string(), "id": id }),
     };
-    Ok(to_json(&result))
+    to_json(&result)
 }
 
 // ───────────── 第 6–8 章：模擬網路 ─────────────
@@ -219,6 +220,16 @@ pub fn verify_transaction(tx_json: &str) -> Result<String, JsError> {
 #[wasm_bindgen]
 pub struct SimNetwork {
     inner: Network,
+}
+
+impl SimNetwork {
+    // 由網頁傳入的索引要先檢查，避免越界，或建立指向不存在節點的連線。
+    fn checked_node(&self, index: usize) -> Result<&Node, JsError> {
+        self.inner
+            .nodes()
+            .get(index)
+            .ok_or_else(|| js_error("找不到指定的節點"))
+    }
 }
 
 #[wasm_bindgen]
@@ -233,12 +244,16 @@ impl SimNetwork {
     ) -> Result<SimNetwork, JsError> {
         let params: ChainParams = from_json(params_json)?;
         Ok(SimNetwork {
-            inner: Network::new(count, params, to_u64(latency_ms), to_u64(start_time)),
+            inner: Network::new(count, params, to_u64(latency_ms), to_u64(start_time))
+                .map_err(js_error)?,
         })
     }
 
-    pub fn connect(&mut self, a: usize, b: usize) {
+    pub fn connect(&mut self, a: usize, b: usize) -> Result<(), JsError> {
+        self.checked_node(a)?;
+        self.checked_node(b)?;
         self.inner.connect(a, b);
+        Ok(())
     }
 
     pub fn disconnect(&mut self, a: usize, b: usize) {
@@ -252,6 +267,7 @@ impl SimNetwork {
 
     /// 把一筆簽好的交易送到某個節點。
     pub fn submit(&mut self, node: usize, tx_json: &str) -> Result<(), JsError> {
+        self.checked_node(node)?;
         let tx: Transaction = from_json(tx_json)?;
         self.inner.submit(node, tx).map_err(js_error)
     }
@@ -266,20 +282,23 @@ impl SimNetwork {
         amount: f64,
         timestamp: f64,
     ) -> Result<String, JsError> {
+        self.checked_node(via)?;
         let tx = Transaction::transfer(
-            self.inner.node(payer).wallet(),
+            self.checked_node(payer)?.wallet(),
             to,
             to_u64(amount),
             to_u64(timestamp),
-        );
-        let id = tx.id();
+        )
+        .map_err(js_error)?;
+        let id = tx.id().map_err(js_error)?;
         self.inner.submit(via, tx).map_err(js_error)?;
         Ok(id)
     }
 
     /// 讓節點挖一個區塊，回傳區塊（JSON）。
-    pub fn mine(&mut self, node: usize) -> String {
-        to_json(&self.inner.mine(node))
+    pub fn mine(&mut self, node: usize) -> Result<String, JsError> {
+        self.checked_node(node)?;
+        to_json(&self.inner.mine(node).map_err(js_error)?)
     }
 
     pub fn advance(&mut self, ms: f64) {
@@ -293,39 +312,35 @@ impl SimNetwork {
 
     /// 某個節點的完整區塊（JSON）。
     #[wasm_bindgen(js_name = nodeBlocks)]
-    pub fn node_blocks(&self, node: usize) -> String {
-        to_json(self.inner.node(node).blocks())
+    pub fn node_blocks(&self, node: usize) -> Result<String, JsError> {
+        to_json(self.checked_node(node)?.blocks())
     }
 
     /// 給畫面用的整體狀態（JSON）。
-    pub fn snapshot(&self) -> String {
+    pub fn snapshot(&self) -> Result<String, JsError> {
         let net = &self.inner;
-        let nodes: Vec<Value> = net
-            .nodes()
-            .iter()
-            .enumerate()
-            .map(|(index, node)| {
-                let chain = node.chain();
-                let blocks: Vec<Value> = chain.blocks().iter().map(block_summary).collect();
-                let mempool: Vec<Value> = node
-                    .mempool()
-                    .transactions()
-                    .iter()
-                    .map(tx_summary)
-                    .collect();
-                json!({
-                    "index": index,
-                    "address": node.address(),
-                    "height": chain.latest().header.index,
-                    "tipHash": chain.latest().hash,
-                    "totalWork": chain.total_work().to_string(),
-                    "nextDifficulty": chain.next_difficulty(),
-                    "blocks": blocks,
-                    "mempool": mempool,
-                    "balances": node.ledger().balances(),
-                })
-            })
-            .collect();
+        let mut nodes = Vec::with_capacity(net.nodes().len());
+        for (index, node) in net.nodes().iter().enumerate() {
+            let chain = node.chain();
+            let latest = chain.latest().map_err(js_error)?;
+            let blocks = chain
+                .blocks()
+                .iter()
+                .map(block_summary)
+                .collect::<Result<Vec<_>, _>>()?;
+            let mempool = tx_summaries(node.mempool().transactions())?;
+            nodes.push(json!({
+                "index": index,
+                "address": node.address(),
+                "height": latest.header.index,
+                "tipHash": latest.hash,
+                "totalWork": chain.total_work().to_string(),
+                "nextDifficulty": chain.next_difficulty(),
+                "blocks": blocks,
+                "mempool": mempool,
+                "balances": node.ledger().balances(),
+            }));
+        }
         let links: Vec<[usize; 2]> = net.links().map(|(a, b)| [a, b]).collect();
         to_json(&json!({
             "now": net.now(),
@@ -338,43 +353,49 @@ impl SimNetwork {
     }
 }
 
-fn block_summary(block: &TxBlock) -> Value {
+fn block_summary(block: &TxBlock) -> Result<Value, JsError> {
     let miner = block.data.first().and_then(|tx| match tx {
         Transaction::Coinbase { to, .. } => Some(to.clone()),
         _ => None,
     });
-    json!({
+    let transactions = tx_summaries(&block.data)?;
+    Ok(json!({
         "index": block.header.index,
         "hash": block.hash,
         "previousHash": block.header.previous_hash,
         "timestamp": block.header.timestamp,
         "difficulty": block.header.difficulty,
         "miner": miner,
-        "transactions": block.data.iter().map(tx_summary).collect::<Vec<_>>(),
-    })
+        "transactions": transactions,
+    }))
 }
 
-fn tx_summary(tx: &Transaction) -> Value {
-    match tx {
+fn tx_summaries(transactions: &[Transaction]) -> Result<Vec<Value>, JsError> {
+    transactions.iter().map(tx_summary).collect()
+}
+
+fn tx_summary(tx: &Transaction) -> Result<Value, JsError> {
+    let id = tx.id().map_err(js_error)?;
+    Ok(match tx {
         Transaction::Coinbase { to, amount, .. } => {
-            json!({ "id": tx.id(), "type": "coinbase", "to": to, "amount": amount })
+            json!({ "id": id, "type": "coinbase", "to": to, "amount": amount })
         }
         Transaction::Transfer(signed) => json!({
-            "id": tx.id(),
+            "id": id,
             "type": "transfer",
             "from": signed.public_key,
             "to": signed.body.to,
             "amount": signed.body.amount,
         }),
         Transaction::File(signed) => json!({
-            "id": tx.id(),
+            "id": id,
             "type": "file",
             "from": signed.public_key,
             "certificateOwner": signed.body.certificate_owner,
             "cerLevel": signed.body.cer_level,
             "unitName": signed.body.unit_name,
         }),
-    }
+    })
 }
 
 // ───────────── 第 9 章：FileChain ─────────────
@@ -391,16 +412,21 @@ impl BrowserNode {
     #[wasm_bindgen(constructor)]
     pub fn new(params_json: &str) -> Result<BrowserNode, JsError> {
         let params: ChainParams = from_json(params_json)?;
+        let wallet = Wallet::generate().map_err(js_error)?;
+        let key = ChainKey::generate().map_err(js_error)?;
         Ok(BrowserNode {
-            inner: Node::new(params, Wallet::generate(), Some(ChainKey::generate())),
+            inner: Node::new(params, wallet, Some(key)).map_err(js_error)?,
         })
     }
 
     /// `GET /getPublicKey`
     #[wasm_bindgen(js_name = getPublicKey)]
-    pub fn get_public_key(&self) -> String {
+    pub fn get_public_key(&self) -> Result<String, JsError> {
         to_json(&PublicKeyResponse {
-            public_key: self.inner.chain_public_key().unwrap_or_default(),
+            public_key: self
+                .inner
+                .chain_public_key()
+                .ok_or_else(|| js_error("節點沒有鏈金鑰"))?,
         })
     }
 
@@ -409,7 +435,7 @@ impl BrowserNode {
     pub fn add_data(&mut self, data_json: &str) -> Result<String, JsError> {
         let data: AddData = from_json(data_json)?;
         self.inner.add_data(data).map_err(js_error)?;
-        Ok(self.pool_list())
+        self.pool_list()
     }
 
     /// `POST /addTransaction`
@@ -417,18 +443,18 @@ impl BrowserNode {
     pub fn add_transaction(&mut self, tx_json: &str) -> Result<String, JsError> {
         let tx: Transaction = from_json(tx_json)?;
         self.inner.submit(tx).map_err(js_error)?;
-        Ok(self.pool_list())
+        self.pool_list()
     }
 
     /// `GET /poolList`
     #[wasm_bindgen(js_name = poolList)]
-    pub fn pool_list(&self) -> String {
+    pub fn pool_list(&self) -> Result<String, JsError> {
         to_json(self.inner.mempool().transactions())
     }
 
     /// `POST /mineBlock`：回傳新區塊；pool 是空的時候回傳 `{status: false, message}`，跟真的節點一樣。
     #[wasm_bindgen(js_name = mineBlock)]
-    pub fn mine_block(&mut self, timestamp: f64) -> String {
+    pub fn mine_block(&mut self, timestamp: f64) -> Result<String, JsError> {
         match self.inner.mine_pool(to_u64(timestamp)) {
             Ok((block, _)) => to_json(&block),
             Err(e) => to_json(&StatusResponse {
@@ -439,7 +465,7 @@ impl BrowserNode {
     }
 
     /// `GET /blocks`
-    pub fn blocks(&self) -> String {
+    pub fn blocks(&self) -> Result<String, JsError> {
         to_json(self.inner.blocks())
     }
 
@@ -447,11 +473,11 @@ impl BrowserNode {
     #[wasm_bindgen(js_name = queryBlockByName)]
     pub fn query_block_by_name(&self, name: &str) -> Result<String, JsError> {
         let hits = self.inner.query_by_name(name).map_err(js_error)?;
-        Ok(to_json(&hits))
+        to_json(&hits)
     }
 
     /// `GET /balances`
-    pub fn balances(&self) -> String {
+    pub fn balances(&self) -> Result<String, JsError> {
         let balances: &BTreeMap<String, u64> = self.inner.ledger().balances();
         to_json(balances)
     }
@@ -473,7 +499,7 @@ pub fn prepare_upload(
     chain_public_hex: &str,
     timestamp: f64,
 ) -> Result<String, JsError> {
-    let level: CerLevel = from_json(&to_json(cer_level))?;
+    let level: CerLevel = from_json(&to_json(cer_level)?)?;
     let unit = Wallet::from_secret_hex(unit_secret_hex).map_err(js_error)?;
     let upload = Upload {
         file,
@@ -483,7 +509,7 @@ pub fn prepare_upload(
         timestamp: to_u64(timestamp),
     };
     let data = filechain::prepare_upload(upload, &unit, chain_public_hex).map_err(js_error)?;
-    Ok(to_json(&data))
+    to_json(&data)
 }
 
 /// 客戶端：把查到的檔案解壓縮並確認雜湊，回傳原始檔案的 bytes。
@@ -515,71 +541,80 @@ mod tests {
     // `JsError` 只能在 wasm 裡建立，所以這裡只測成功的路徑。
 
     #[test]
-    fn text_chain_round_trip() {
-        let params = to_json(&ChainParams::fixed_difficulty(4));
-        let genesis = genesis_block();
+    fn text_chain_round_trip() -> Result<(), JsError> {
+        let params = to_json(&ChainParams::fixed_difficulty(4))?;
+        let genesis = genesis_block()?;
         let blocks = format!("[{genesis}]");
-        let template = next_block(&blocks, &params, 1.7e12, "hello").unwrap();
-        let mut mined: Value = serde_json::from_str(&mine_steps(&template, 1).unwrap()).unwrap();
+        let template = next_block(&blocks, &params, 1.7e12, "hello")?;
+        let mut mined: Value = from_json(&mine_steps(&template, 1)?)?;
         while mined["found"] != true {
-            mined = serde_json::from_str(&mine_steps(&mined["block"].to_string(), 100).unwrap())
-                .unwrap();
+            mined = from_json(&mine_steps(&mined["block"].to_string(), 100)?)?;
         }
         let chain = format!("[{genesis},{}]", mined["block"]);
-        let statuses: Value =
-            serde_json::from_str(&check_text_chain(&chain, &params).unwrap()).unwrap();
+        let statuses: Value = from_json(&check_text_chain(&chain, &params)?)?;
         assert_eq!(
             statuses,
             json!([{ "status": "valid" }, { "status": "valid" }])
         );
+        Ok(())
     }
 
     #[test]
-    fn browser_node_matches_the_http_api_shapes() {
-        let params = to_json(&ChainParams::fixed_difficulty(4));
-        let mut node = BrowserNode::new(&params).unwrap();
-        let key: Value = serde_json::from_str(&node.get_public_key()).unwrap();
-        let wallet: Value = serde_json::from_str(&generate_wallet()).unwrap();
+    fn mine_steps_counts_attempts_across_nonce_wraparound() -> Result<(), JsError> {
+        let mut block: TextBlock = from_json(&genesis_block()?)?;
+        block.header.nonce = u64::MAX;
+        // 雜湊只有 256 位元，這次一定不會找到滿足難度的結果。
+        block.header.difficulty = 257;
+        let result: Value = from_json(&mine_steps(&to_json(&block)?, 2)?)?;
+        assert_eq!(result["attempts"], 2);
+        assert_eq!(result["block"]["nonce"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn browser_node_matches_the_http_api_shapes() -> Result<(), JsError> {
+        let params = to_json(&ChainParams::fixed_difficulty(4))?;
+        let mut node = BrowserNode::new(&params)?;
+        let key: PublicKeyResponse = from_json(&node.get_public_key()?)?;
+        let wallet: Value = from_json(&generate_wallet()?)?;
+        let secret = wallet["secret"]
+            .as_str()
+            .ok_or_else(|| js_error("missing secret"))?;
         let data = prepare_upload(
             b"file",
             "Miles",
             "Low",
             "AMERICA",
-            wallet["secret"].as_str().unwrap(),
-            key["public_key"].as_str().unwrap(),
+            secret,
+            &key.public_key,
             1.7e12,
-        )
-        .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&node.add_data(&data).unwrap())
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        let block: Value = serde_json::from_str(&node.mine_block(1.7e12)).unwrap();
+        )?;
+        let pool: Vec<Transaction> = from_json(&node.add_data(&data)?)?;
+        assert_eq!(pool.len(), 1);
+        let block: Value = from_json(&node.mine_block(1.7e12)?)?;
         assert_eq!(block["index"], 1);
-        let empty: Value = serde_json::from_str(&node.mine_block(1.7e12)).unwrap();
+        let empty: Value = from_json(&node.mine_block(1.7e12)?)?;
         assert_eq!(empty["status"], false);
-        let hits: Value =
-            serde_json::from_str(&node.query_block_by_name("Miles").unwrap()).unwrap();
-        assert_eq!(read_hit(&hits[0].to_string()).unwrap(), b"file");
+        let hits: Value = from_json(&node.query_block_by_name("Miles")?)?;
+        assert_eq!(read_hit(&hits[0].to_string())?, b"file");
+        Ok(())
     }
 
     #[test]
-    fn sim_network_snapshot() {
-        let params = to_json(&ChainParams::fixed_difficulty(4));
-        let mut net = SimNetwork::new(3, &params, 100.0, 1.7e12).unwrap();
+    fn sim_network_snapshot() -> Result<(), JsError> {
+        let params = to_json(&ChainParams::fixed_difficulty(4))?;
+        let mut net = SimNetwork::new(3, &params, 100.0, 1.7e12)?;
         net.connect_all();
-        net.mine(0);
+        net.mine(0)?;
         net.run_until_idle();
         let to = net.inner.node(1).address();
-        net.transfer(0, 0, &to, 10.0, 1.7e12).unwrap();
+        let tx_id = net.transfer(0, 0, &to, 10.0, 1.7e12)?;
         net.run_until_idle();
-        let snapshot: Value = serde_json::from_str(&net.snapshot()).unwrap();
+        let snapshot: Value = from_json(&net.snapshot()?)?;
         assert_eq!(snapshot["nodes"][2]["height"], 1);
+        assert_eq!(snapshot["nodes"][2]["mempool"][0]["id"], tx_id);
         assert_eq!(snapshot["nodes"][2]["mempool"][0]["amount"], 10);
-        assert_eq!(snapshot["links"].as_array().unwrap().len(), 3);
+        assert_eq!(snapshot["links"].as_array().map(Vec::len), Some(3));
+        Ok(())
     }
 }

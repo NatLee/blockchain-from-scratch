@@ -30,6 +30,13 @@ where
     In: Stream<Item = String> + Send,
     Out: Sink<String> + Send + 'static,
 {
+    let greeting = match serde_json::to_string(&Node::greeting()) {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::error!("無法編碼節點問候訊息：{error}");
+            return;
+        }
+    };
     let (sender, mut receiver) = mpsc::unbounded_channel::<String>();
     let id = state.add_peer(address, sender.clone());
 
@@ -45,7 +52,6 @@ where
     });
 
     // 一連上就先問對方最新的區塊。
-    let greeting = serde_json::to_string(&Node::greeting()).expect("messages serialize to JSON");
     let _ = sender.send(greeting);
 
     // 收的方向：在這個 task 裡一直讀。`pin!` 把 stream 固定在記憶體裡，`next().await` 才能用。

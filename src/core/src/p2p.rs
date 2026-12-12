@@ -34,9 +34,10 @@ impl Message {
                 [one] => format!("RESPONSE_BLOCKCHAIN #{}", one.header.index),
                 many => format!("RESPONSE_BLOCKCHAIN ×{}", many.len()),
             },
-            Message::BroadcastTransaction { transaction } => {
-                format!("BROADCAST_TRANSACTION {}", &transaction.id()[..8])
-            }
+            Message::BroadcastTransaction { transaction } => match transaction.id() {
+                Ok(id) => format!("BROADCAST_TRANSACTION {id:.8}"),
+                Err(e) => format!("BROADCAST_TRANSACTION ({e})"),
+            },
         }
     }
 }
@@ -46,10 +47,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn json_uses_the_original_style_type_names() {
-        let json = serde_json::to_string(&Message::QueryLatest).unwrap();
+    fn json_uses_the_original_style_type_names() -> Result<(), Box<dyn std::error::Error>> {
+        let json = serde_json::to_string(&Message::QueryLatest)?;
         assert_eq!(json, r#"{"type":"QUERY_LATEST"}"#);
-        let back: Message = serde_json::from_str(r#"{"type":"QUERY_ALL"}"#).unwrap();
+        let back: Message = serde_json::from_str(r#"{"type":"QUERY_ALL"}"#)?;
         assert_eq!(back, Message::QueryAll);
+        Ok(())
     }
 }

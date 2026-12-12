@@ -13,6 +13,10 @@ use crate::pow::{chain_work, meets_difficulty, next_difficulty};
 /// 一個區塊為什麼不合法。
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BlockError {
+    #[error("無法將區塊內容序列化為 JSON")]
+    Encoding,
+    #[error("區塊編號已達上限")]
+    IndexOverflow,
     #[error("創世區塊跟大家的不一樣")]
     BadGenesis,
     #[error("data_hash 對不上內容：內容被改過")]
@@ -52,7 +56,7 @@ pub enum BlockStatus {
 
 /// 只看區塊自己：內容和標頭有沒有被改過。
 pub fn check_contents<D: Serialize>(block: &Block<D>) -> Result<(), BlockError> {
-    if data_hash(&block.data) != block.header.data_hash {
+    if data_hash(&block.data)? != block.header.data_hash {
         return Err(BlockError::BadDataHash);
     }
     if block.header.compute_hash() != block.hash {
@@ -69,12 +73,14 @@ pub fn check_next<D: Serialize>(
     block: &Block<D>,
     params: &ChainParams,
 ) -> Result<(), BlockError> {
-    let previous = prefix
-        .last()
-        .expect("prefix always starts with the genesis block");
+    let previous = prefix.last().ok_or(BlockError::BadGenesis)?;
 
     check_contents(block)?;
-    let expected_index = previous.header.index + 1;
+    let expected_index = previous
+        .header
+        .index
+        .checked_add(1)
+        .ok_or(BlockError::IndexOverflow)?;
     if block.header.index != expected_index {
         return Err(BlockError::BadIndex {
             expected: expected_index,
@@ -131,7 +137,7 @@ pub fn check_genesis<D: Serialize + Default + PartialEq>(
     block: &Block<D>,
 ) -> Result<(), BlockError> {
     check_contents(block)?;
-    if *block != Block::genesis(D::default()) {
+    if *block != Block::genesis(D::default())? {
         return Err(BlockError::BadGenesis);
     }
     Ok(())
@@ -146,11 +152,11 @@ pub struct Blockchain<D> {
 
 impl<D: Serialize + Default + Clone + PartialEq> Blockchain<D> {
     /// 只有創世區塊的新鏈。
-    pub fn new(params: ChainParams) -> Self {
-        Blockchain {
-            blocks: vec![Block::genesis(D::default())],
+    pub fn new(params: ChainParams) -> Result<Self, BlockError> {
+        Ok(Blockchain {
+            blocks: vec![Block::genesis(D::default())?],
             params,
-        }
+        })
     }
 
     /// 用別人給的一串區塊建一條鏈；每個區塊都會檢查，有問題就回傳是哪一個。
@@ -177,11 +183,9 @@ impl<D: Serialize + Default + Clone + PartialEq> Blockchain<D> {
         &self.params
     }
 
-    /// 最新的區塊。鏈至少有創世區塊，所以一定有。
-    pub fn latest(&self) -> &Block<D> {
-        self.blocks
-            .last()
-            .expect("a chain always has the genesis block")
+    /// 取得最新區塊。缺少創世區塊時拒絕繼續建鏈。
+    pub fn latest(&self) -> Result<&Block<D>, BlockError> {
+        self.blocks.last().ok_or(BlockError::BadGenesis)
     }
 
     /// 有幾個區塊（含創世區塊）。
@@ -207,10 +211,14 @@ impl<D: Serialize + Default + Clone + PartialEq> Blockchain<D> {
     /// 接在最新區塊後面的新區塊（還沒挖礦）。
     ///
     /// 時鐘不準的時候，時間至少不要比前一個區塊早，不然區塊會不合法。
-    pub fn next_block(&self, timestamp: u64, data: D) -> Block<D> {
-        let latest = self.latest();
+    pub fn next_block(&self, timestamp: u64, data: D) -> Result<Block<D>, BlockError> {
+        let latest = self.latest()?;
         Block::new(
-            latest.header.index + 1,
+            latest
+                .header
+                .index
+                .checked_add(1)
+                .ok_or(BlockError::IndexOverflow)?,
             latest.hash.clone(),
             timestamp.max(latest.header.timestamp),
             self.next_difficulty(),
@@ -230,26 +238,51 @@ impl<D: Serialize + Default + Clone + PartialEq> Blockchain<D> {
 mod tests {
     use super::*;
 
-    fn text_chain(texts: &[&str]) -> Blockchain<String> {
-        let mut chain = Blockchain::new(ChainParams::fixed_difficulty(0));
+    #[test]
+    fn refuses_an_empty_prefix_and_an_overflowing_index() -> Result<(), BlockError> {
+        let params = ChainParams::fixed_difficulty(0);
+        let mut previous = Block::genesis(String::new())?;
+        let block = Block::new(
+            1,
+            previous.hash.clone(),
+            previous.header.timestamp,
+            0,
+            String::new(),
+        )?;
+        assert_eq!(
+            check_next(&[], &block, &params),
+            Err(BlockError::BadGenesis)
+        );
+        previous.header.index = u64::MAX;
+        assert_eq!(
+            check_next(&[previous], &block, &params),
+            Err(BlockError::IndexOverflow)
+        );
+        Ok(())
+    }
+
+    fn text_chain(texts: &[&str]) -> Result<Blockchain<String>, Box<dyn std::error::Error>> {
+        let mut chain = Blockchain::new(ChainParams::fixed_difficulty(0))?;
         for (i, text) in texts.iter().enumerate() {
-            let block = chain.next_block(1_700_000_000_000 + i as u64, text.to_string());
-            chain.push(block).unwrap();
+            let block = chain.next_block(1_700_000_000_000 + i as u64, text.to_string())?;
+            chain.push(block)?;
         }
-        chain
+        Ok(chain)
     }
 
     #[test]
-    fn a_fresh_chain_is_valid() {
-        let chain = text_chain(&["a", "b", "c"]);
+    fn a_fresh_chain_is_valid() -> Result<(), Box<dyn std::error::Error>> {
+        let chain = text_chain(&["a", "b", "c"])?;
         assert_eq!(chain.len(), 4);
         let statuses = check_blocks(chain.blocks(), chain.params());
         assert!(statuses.iter().all(|s| *s == BlockStatus::Valid));
+        Ok(())
     }
 
     #[test]
-    fn tampered_data_is_detected_and_everything_after_is_untrusted() {
-        let chain = text_chain(&["a", "b", "c"]);
+    fn tampered_data_is_detected_and_everything_after_is_untrusted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let chain = text_chain(&["a", "b", "c"])?;
         let mut blocks = chain.blocks().to_vec();
         blocks[1].data = "A".to_string();
 
@@ -258,14 +291,15 @@ mod tests {
         assert_eq!(statuses[1], BlockStatus::Invalid(BlockError::BadDataHash));
         assert_eq!(statuses[2], BlockStatus::BuildsOnInvalid);
         assert_eq!(statuses[3], BlockStatus::BuildsOnInvalid);
+        Ok(())
     }
 
     #[test]
-    fn rehashing_a_tampered_block_breaks_the_next_link() {
-        let chain = text_chain(&["a", "b", "c"]);
+    fn rehashing_a_tampered_block_breaks_the_next_link() -> Result<(), Box<dyn std::error::Error>> {
+        let chain = text_chain(&["a", "b", "c"])?;
         let mut blocks = chain.blocks().to_vec();
         blocks[1].data = "A".to_string();
-        blocks[1].rehash();
+        blocks[1].rehash()?;
 
         let statuses = check_blocks(&blocks, chain.params());
         assert_eq!(statuses[1], BlockStatus::Valid);
@@ -273,34 +307,41 @@ mod tests {
             statuses[2],
             BlockStatus::Invalid(BlockError::BadPreviousHash)
         );
+        Ok(())
     }
 
     #[test]
-    fn from_blocks_reports_the_first_bad_block() {
-        let chain = text_chain(&["a", "b"]);
+    fn from_blocks_reports_the_first_bad_block() -> Result<(), Box<dyn std::error::Error>> {
+        let chain = text_chain(&["a", "b"])?;
         let mut blocks = chain.blocks().to_vec();
         blocks[2].header.timestamp = 0;
-        blocks[2].rehash();
-        let err = Blockchain::from_blocks(blocks, chain.params().clone()).unwrap_err();
+        blocks[2].rehash()?;
+        let err = Blockchain::from_blocks(blocks, chain.params().clone())
+            .err()
+            .ok_or("accepted bad timestamp")?;
         assert_eq!(err.index, 2);
         assert_eq!(err.error, BlockError::BadTimestamp);
+        Ok(())
     }
 
     #[test]
-    fn rejects_a_different_genesis() {
-        let mut blocks = text_chain(&[]).blocks().to_vec();
+    fn rejects_a_different_genesis() -> Result<(), Box<dyn std::error::Error>> {
+        let mut blocks = text_chain(&[])?.blocks().to_vec();
         blocks[0].data = "my genesis block!!".to_string();
-        blocks[0].rehash();
-        let err = Blockchain::from_blocks(blocks, ChainParams::fixed_difficulty(0)).unwrap_err();
+        blocks[0].rehash()?;
+        let err = Blockchain::from_blocks(blocks, ChainParams::fixed_difficulty(0))
+            .err()
+            .ok_or("accepted bad genesis")?;
         assert_eq!(err.error, BlockError::BadGenesis);
+        Ok(())
     }
 
     #[test]
-    fn rejects_wrong_index() {
-        let chain = text_chain(&["a"]);
-        let mut block = chain.next_block(1_800_000_000_000, "b".to_string());
+    fn rejects_wrong_index() -> Result<(), Box<dyn std::error::Error>> {
+        let chain = text_chain(&["a"])?;
+        let mut block = chain.next_block(1_800_000_000_000, "b".to_string())?;
         block.header.index = 5;
-        block.rehash();
+        block.rehash()?;
         let mut chain = chain;
         assert_eq!(
             chain.push(block),
@@ -309,5 +350,6 @@ mod tests {
                 actual: 5
             })
         );
+        Ok(())
     }
 }

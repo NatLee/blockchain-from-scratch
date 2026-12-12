@@ -113,6 +113,10 @@ pub enum AcceptError {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ReplaceError {
     #[error(transparent)]
+    Transaction(#[from] TxError),
+    #[error(transparent)]
+    Block(#[from] BlockError),
+    #[error(transparent)]
     Chain(#[from] ChainError),
     #[error(transparent)]
     Ledger(#[from] LedgerError),
@@ -123,6 +127,8 @@ pub enum ReplaceError {
 /// `POST /mineBlock` 為什麼不出塊。
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum MineError {
+    #[error(transparent)]
+    Template(#[from] BlockError),
     #[error("{}", EMPTY_POOL_MESSAGE)]
     EmptyPool,
     #[error("挖礦期間鏈已經更新了，這個區塊接不上：{0}")]
@@ -155,15 +161,19 @@ pub struct Node {
 
 impl Node {
     /// 新節點：只有創世區塊。`wallet` 收出塊獎勵；`chain_key` 是 FileChain 解密用的鏈私鑰，可以沒有。
-    pub fn new(params: ChainParams, wallet: Wallet, chain_key: Option<ChainKey>) -> Self {
-        Node {
-            chain: Blockchain::new(params),
+    pub fn new(
+        params: ChainParams,
+        wallet: Wallet,
+        chain_key: Option<ChainKey>,
+    ) -> Result<Self, BlockError> {
+        Ok(Node {
+            chain: Blockchain::new(params)?,
             ledger: Ledger::default(),
             mempool: Mempool::default(),
             wallet,
             chain_key,
             events: Vec::new(),
-        }
+        })
     }
 
     pub fn chain(&self) -> &Blockchain<Vec<Transaction>> {
@@ -209,7 +219,7 @@ impl Node {
 
     /// 收到一筆新交易（從 API 或其他節點）：檢查後放進 mempool，並轉傳給其他節點。
     pub fn submit(&mut self, tx: Transaction) -> Result<Vec<Outbound>, TxError> {
-        let id = tx.id();
+        let id = tx.id()?;
         // `tx.clone()`：一份放進 mempool，一份留著做廣播訊息。
         match self.mempool.add(tx.clone(), &self.ledger) {
             Ok(Added::New) => {
@@ -234,7 +244,7 @@ impl Node {
     }
 
     /// 準備下一個區塊（還沒挖礦）。真的節點會在別的執行緒挖礦，挖礦期間不鎖住節點。
-    pub fn block_template(&self, timestamp: u64) -> TxBlock {
+    pub fn block_template(&self, timestamp: u64) -> Result<TxBlock, BlockError> {
         miner::assemble(&self.chain, &self.mempool, &self.address(), timestamp)
     }
 
@@ -245,12 +255,10 @@ impl Node {
     }
 
     /// 準備區塊、挖礦、接受，一次做完（測試、模擬和瀏覽器用）。
-    pub fn mine(&mut self, timestamp: u64) -> (TxBlock, Vec<Outbound>) {
-        let (block, _) = pow::mine(self.block_template(timestamp));
-        let outbound = self
-            .accept_mined(block.clone())
-            .expect("a block mined on top of our own tip is valid");
-        (block, outbound)
+    pub fn mine(&mut self, timestamp: u64) -> Result<(TxBlock, Vec<Outbound>), AcceptError> {
+        let (block, _) = pow::mine(self.block_template(timestamp)?);
+        let outbound = self.accept_mined(block.clone())?;
+        Ok((block, outbound))
     }
 
     /// `POST /mineBlock` 的規則（沿用原本的 API）：pool 是空的就不出塊。
@@ -259,7 +267,7 @@ impl Node {
         if self.mempool.is_empty() {
             return Err(MineError::EmptyPool);
         }
-        Ok(self.block_template(timestamp))
+        Ok(self.block_template(timestamp)?)
     }
 
     /// `POST /mineBlock` 一次做完：檢查 pool、準備、挖礦、接受。
@@ -278,9 +286,7 @@ impl Node {
     /// 處理其他節點送來的訊息，回傳要送出的訊息。
     pub fn handle(&mut self, message: Message) -> Vec<Outbound> {
         match message {
-            Message::QueryLatest => vec![Outbound::Reply(Message::ResponseBlockchain {
-                blocks: vec![self.chain.latest().clone()],
-            })],
+            Message::QueryLatest => vec![Outbound::Reply(self.latest_response())],
             Message::QueryAll => vec![Outbound::Reply(Message::ResponseBlockchain {
                 blocks: self.blocks().to_vec(),
             })],
@@ -310,7 +316,9 @@ impl Node {
             Replace,
         }
         let plan = {
-            let our_latest = self.chain.latest();
+            let Some(our_latest) = self.blocks().last() else {
+                return Vec::new();
+            };
             match blocks.as_slice() {
                 [] => Plan::Ignore,
                 [block] if self.blocks().iter().any(|b| b.hash == block.hash) => Plan::Ignore,
@@ -326,7 +334,9 @@ impl Node {
             Plan::AskForAll => vec![Outbound::Reply(Message::QueryAll)],
             Plan::Append => {
                 // `pop` 把區塊從 Vec 拿出來（所有權轉給我們），不用再複製一份。
-                let block = blocks.pop().expect("exactly one block");
+                let Some(block) = blocks.pop() else {
+                    return Vec::new();
+                };
                 match self.accept_block(block) {
                     Ok(()) => vec![self.announce_latest()],
                     Err(_) => Vec::new(),
@@ -339,10 +349,14 @@ impl Node {
         }
     }
 
+    fn latest_response(&self) -> Message {
+        Message::ResponseBlockchain {
+            blocks: self.blocks().last().cloned().into_iter().collect(),
+        }
+    }
+
     fn announce_latest(&self) -> Outbound {
-        Outbound::Broadcast(Message::ResponseBlockchain {
-            blocks: vec![self.chain.latest().clone()],
-        })
+        Outbound::Broadcast(self.latest_response())
     }
 
     /// 檢查一個要接在最新區塊後面的區塊：先在帳本的副本上試算交易，全部通過才真的接上。
@@ -393,29 +407,24 @@ impl Node {
         let ledger = Ledger::from_blocks(candidate.blocks(), candidate.params())?;
 
         let fork_index = consensus::fork_point(self.blocks(), candidate.blocks());
-        let orphaned = consensus::orphaned_transactions(self.blocks(), candidate.blocks());
-        let orphaned_ids: Vec<String> = orphaned.iter().map(Transaction::id).collect();
+        let orphaned = consensus::orphaned_transactions(self.blocks(), candidate.blocks())?;
+        let old_height = self.chain.latest()?.header.index;
+        let new_height = candidate.latest()?.header.index;
+        let orphaned_count = orphaned.len();
         // 被換掉的交易排在前面（它們比較早送出），再接原本 mempool 裡的交易。
-        let pending = std::mem::take(&mut self.mempool);
-        let candidates = orphaned
-            .into_iter()
-            .chain(pending.transactions().iter().cloned());
-        self.mempool = Mempool::rebuild(candidates, &ledger);
-        let returned = self
-            .mempool
-            .transactions()
-            .iter()
-            .filter(|tx| orphaned_ids.contains(&tx.id()))
-            .count();
-
-        let old_height = self.chain.latest().header.index;
+        let mut rebuilt = Mempool::rebuild(orphaned, &ledger);
+        let returned = rebuilt.len();
+        for tx in self.mempool.transactions() {
+            let _ = rebuilt.add(tx.clone(), &ledger);
+        }
+        self.mempool = rebuilt;
         self.chain = candidate;
         self.ledger = ledger;
         self.events.push(NodeEvent::ChainReplaced {
             old_height,
-            new_height: self.chain.latest().header.index,
+            new_height,
             fork_index,
-            orphaned: orphaned_ids.len(),
+            orphaned: orphaned_count,
             returned,
         });
         Ok(())
@@ -426,37 +435,38 @@ impl Node {
 mod tests {
     use super::*;
 
-    fn node() -> Node {
-        Node::new(
+    fn node() -> Result<Node, Box<dyn std::error::Error>> {
+        Ok(Node::new(
             ChainParams::fixed_difficulty(4),
-            Wallet::generate(),
-            Some(ChainKey::generate()),
-        )
+            Wallet::generate()?,
+            Some(ChainKey::generate()?),
+        )?)
     }
 
     #[test]
-    fn answers_queries() {
-        let mut a = node();
+    fn answers_queries() -> Result<(), Box<dyn std::error::Error>> {
+        let mut a = node()?;
         let replies = a.handle(Message::QueryLatest);
         assert!(
             matches!(&replies[..], [Outbound::Reply(Message::ResponseBlockchain { blocks })] if blocks.len() == 1)
         );
-        a.mine(1_700_000_000_000);
+        a.mine(1_700_000_000_000)?;
         let replies = a.handle(Message::QueryAll);
         assert!(
             matches!(&replies[..], [Outbound::Reply(Message::ResponseBlockchain { blocks })] if blocks.len() == 2)
         );
+        Ok(())
     }
 
     #[test]
-    fn appends_a_block_that_extends_our_tip() {
-        let mut a = node();
-        let mut b = node();
-        let (block, _) = a.mine(1_700_000_000_000);
+    fn appends_a_block_that_extends_our_tip() -> Result<(), Box<dyn std::error::Error>> {
+        let mut a = node()?;
+        let mut b = node()?;
+        let (block, _) = a.mine(1_700_000_000_000)?;
         let out = b.handle(Message::ResponseBlockchain {
             blocks: vec![block.clone()],
         });
-        assert_eq!(b.chain().latest().hash, block.hash);
+        assert_eq!(b.chain().latest()?.hash, block.hash);
         assert!(matches!(&out[..], [Outbound::Broadcast(_)]));
         // 再收到一次同一個區塊：已經有了，不理它。
         assert!(
@@ -465,14 +475,15 @@ mod tests {
             })
             .is_empty()
         );
+        Ok(())
     }
 
     #[test]
-    fn asks_for_the_whole_chain_when_behind() {
-        let mut a = node();
-        let mut b = node();
-        a.mine(1_700_000_000_000);
-        let (latest, _) = a.mine(1_700_000_001_000);
+    fn asks_for_the_whole_chain_when_behind() -> Result<(), Box<dyn std::error::Error>> {
+        let mut a = node()?;
+        let mut b = node()?;
+        a.mine(1_700_000_000_000)?;
+        let (latest, _) = a.mine(1_700_000_001_000)?;
         let out = b.handle(Message::ResponseBlockchain {
             blocks: vec![latest],
         });
@@ -481,25 +492,30 @@ mod tests {
             blocks: a.blocks().to_vec(),
         });
         assert_eq!(b.chain().len(), 3);
+        Ok(())
     }
 
     #[test]
-    fn empty_pool_keeps_the_original_api_message() {
-        let mut a = node();
-        assert_eq!(a.mine_pool(1).unwrap_err().to_string(), EMPTY_POOL_MESSAGE);
+    fn empty_pool_keeps_the_original_api_message() -> Result<(), Box<dyn std::error::Error>> {
+        let mut a = node()?;
+        assert_eq!(
+            a.mine_pool(1).err().map(|e| e.to_string()),
+            Some(EMPTY_POOL_MESSAGE.to_owned())
+        );
+        Ok(())
     }
 
     #[test]
-    fn rejects_a_block_with_a_bad_transaction() {
-        let a = node();
-        let mut b = node();
+    fn rejects_a_block_with_a_bad_transaction() -> Result<(), Box<dyn std::error::Error>> {
+        let a = node()?;
+        let mut b = node()?;
         // Alice 沒有錢卻轉帳；直接塞進區塊（繞過 mempool 的檢查）。
-        let alice = Wallet::generate();
-        let mut template = a.block_template(1_700_000_000_000);
+        let alice = Wallet::generate()?;
+        let mut template = a.block_template(1_700_000_000_000)?;
         template
             .data
-            .push(Transaction::transfer(&alice, &alice.address(), 10, 1));
-        template.rehash();
+            .push(Transaction::transfer(&alice, &alice.address(), 10, 1)?);
+        template.rehash()?;
         let (block, _) = pow::mine(template);
         b.handle(Message::ResponseBlockchain {
             blocks: vec![block],
@@ -509,5 +525,6 @@ mod tests {
             b.drain_events().last(),
             Some(NodeEvent::BlockRejected { .. })
         ));
+        Ok(())
     }
 }

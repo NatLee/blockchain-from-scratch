@@ -8,11 +8,19 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 
 use crate::block::GENESIS_TIMESTAMP;
-use crate::node::{Node, Outbound};
+use crate::node::{AcceptError, Node, Outbound};
 use crate::p2p::Message;
 use crate::params::ChainParams;
 use crate::transaction::{Transaction, TxBlock, TxError};
-use crate::wallet::Wallet;
+use crate::wallet::{KeyError, Wallet};
+
+#[derive(Debug, thiserror::Error)]
+pub enum NetworkError {
+    #[error(transparent)]
+    Key(#[from] KeyError),
+    #[error(transparent)]
+    Block(#[from] crate::chain::BlockError),
+}
 
 /// 一則還在路上的訊息。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -53,11 +61,17 @@ pub struct Network {
 
 impl Network {
     /// 建立 `count` 個節點，還沒接線。`start_time` 是模擬時鐘的起點（毫秒），要比創世區塊晚。
-    pub fn new(count: usize, params: ChainParams, latency_ms: u64, start_time: u64) -> Self {
-        let nodes = (0..count)
-            .map(|_| Node::new(params.clone(), Wallet::generate(), None))
-            .collect();
-        Self::from_nodes(nodes, latency_ms, start_time)
+    pub fn new(
+        count: usize,
+        params: ChainParams,
+        latency_ms: u64,
+        start_time: u64,
+    ) -> Result<Self, NetworkError> {
+        let mut nodes = Vec::with_capacity(count);
+        for _ in 0..count {
+            nodes.push(Node::new(params.clone(), Wallet::generate()?, None)?);
+        }
+        Ok(Self::from_nodes(nodes, latency_ms, start_time))
     }
 
     /// 用自己建好的節點組成網路，例如共用同一把 FileChain 鏈金鑰的節點。
@@ -149,11 +163,12 @@ impl Network {
     }
 
     /// 讓某個節點挖一個區塊。
-    pub fn mine(&mut self, node: usize) -> TxBlock {
-        let (block, outbound) = self.nodes[node].mine(self.now);
+    pub fn mine(&mut self, node: usize) -> Result<TxBlock, AcceptError> {
+        let result = self.nodes[node].mine(self.now);
         self.collect_events(node);
+        let (block, outbound) = result?;
         self.dispatch(node, None, outbound);
-        block
+        Ok(block)
     }
 
     /// 讓時間前進 `ms` 毫秒，送達這段時間內到的訊息（包括途中新產生的訊息）。
@@ -261,70 +276,75 @@ mod tests {
 
     const START: u64 = 1_700_000_000_000;
 
-    fn network(count: usize) -> Network {
-        let mut net = Network::new(count, ChainParams::fixed_difficulty(4), 100, START);
+    fn network(count: usize) -> Result<Network, Box<dyn std::error::Error>> {
+        let mut net = Network::new(count, ChainParams::fixed_difficulty(4), 100, START)?;
         net.connect_all();
         net.run_until_idle(1_000);
-        net
+        Ok(net)
     }
 
-    fn tips(net: &Network) -> Vec<String> {
-        net.nodes()
+    fn tips(net: &Network) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        Ok(net
+            .nodes()
             .iter()
-            .map(|n| n.chain().latest().hash.clone())
-            .collect()
+            .map(|n| n.chain().latest().map(|block| block.hash.clone()))
+            .collect::<Result<_, _>>()?)
     }
 
     #[test]
-    fn a_mined_block_reaches_everyone() {
-        let mut net = network(3);
-        let block = net.mine(0);
+    fn a_mined_block_reaches_everyone() -> Result<(), Box<dyn std::error::Error>> {
+        let mut net = network(3)?;
+        let block = net.mine(0)?;
         net.run_until_idle(1_000);
-        assert!(tips(&net).iter().all(|t| *t == block.hash));
+        assert!(tips(&net)?.iter().all(|t| *t == block.hash));
+        Ok(())
     }
 
     #[test]
-    fn messages_take_time() {
-        let mut net = network(2);
-        let block = net.mine(0);
+    fn messages_take_time() -> Result<(), Box<dyn std::error::Error>> {
+        let mut net = network(2)?;
+        let block = net.mine(0)?;
         net.advance(50);
-        assert_ne!(net.node(1).chain().latest().hash, block.hash);
+        assert_ne!(net.node(1).chain().latest()?.hash, block.hash);
         net.advance(50);
-        assert_eq!(net.node(1).chain().latest().hash, block.hash);
+        assert_eq!(net.node(1).chain().latest()?.hash, block.hash);
+        Ok(())
     }
 
     #[test]
-    fn a_line_topology_relays_transactions() {
+    fn a_line_topology_relays_transactions() -> Result<(), Box<dyn std::error::Error>> {
         // 0 — 1 — 2：節點 0 和 2 沒有直接接上，交易靠節點 1 轉傳。
-        let mut net = Network::new(3, ChainParams::fixed_difficulty(4), 100, START);
+        let mut net = Network::new(3, ChainParams::fixed_difficulty(4), 100, START)?;
         net.connect(0, 1);
         net.connect(1, 2);
         net.run_until_idle(1_000);
-        net.mine(0);
+        net.mine(0)?;
         net.run_until_idle(1_000);
 
         // 節點 0 的礦工把剛拿到的出塊獎勵轉 10 元給節點 2 的礦工。
         let to = net.node(2).address();
-        let tx = Transaction::transfer(net.node(0).wallet(), &to, 10, START);
-        net.submit(0, tx).unwrap();
+        let tx = Transaction::transfer(net.node(0).wallet(), &to, 10, START)?;
+        net.submit(0, tx)?;
         net.run_until_idle(1_000);
         assert_eq!(net.node(2).mempool().len(), 1);
 
-        net.mine(2);
+        net.mine(2)?;
         net.run_until_idle(1_000);
         assert_eq!(net.node(0).ledger().balance(&to), 50 + 10);
 
         // 出塊獎勵不能從 API 送進來。
         let fake = Transaction::coinbase(&to, 1_000, 99);
         assert_eq!(net.submit(0, fake), Err(TxError::UnexpectedCoinbase));
+        Ok(())
     }
 
     #[test]
-    fn disconnecting_drops_messages_in_flight() {
-        let mut net = network(2);
-        net.mine(0);
+    fn disconnecting_drops_messages_in_flight() -> Result<(), Box<dyn std::error::Error>> {
+        let mut net = network(2)?;
+        net.mine(0)?;
         net.disconnect(0, 1);
         net.run_until_idle(1_000);
         assert_eq!(net.node(1).chain().len(), 1);
+        Ok(())
     }
 }

@@ -14,6 +14,8 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 /// 金鑰或簽章的格式不對。
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum KeyError {
+    #[error("無法取得安全的隨機數")]
+    RandomUnavailable,
     #[error("金鑰要是 64 個十六進位字元")]
     BadKey,
     #[error("簽章要是 128 個十六進位字元")]
@@ -23,10 +25,10 @@ pub enum KeyError {
 }
 
 /// 產生 32 bytes 的隨機數，來源是作業系統（瀏覽器裡是 `crypto.getRandomValues`）。
-pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
+pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], KeyError> {
     let mut bytes = [0u8; N];
-    getrandom::fill(&mut bytes).expect("the operating system random number generator is available");
-    bytes
+    getrandom::fill(&mut bytes).map_err(|_| KeyError::RandomUnavailable)?;
+    Ok(bytes)
 }
 
 /// 錢包：一把 Ed25519 私鑰。
@@ -39,10 +41,10 @@ pub struct Wallet {
 
 impl Wallet {
     /// 用作業系統的隨機數產生新錢包。
-    pub fn generate() -> Self {
-        Wallet {
-            key: SigningKey::from_bytes(&random_bytes()),
-        }
+    pub fn generate() -> Result<Self, KeyError> {
+        Ok(Wallet {
+            key: SigningKey::from_bytes(&random_bytes()?),
+        })
     }
 
     /// 從十六進位的私鑰還原錢包。
@@ -98,49 +100,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn signature_round_trip() {
-        let alice = Wallet::generate();
+    fn signature_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = Wallet::generate()?;
         let signature = alice.sign(b"pay bob 10");
         assert_eq!(verify(&alice.address(), b"pay bob 10", &signature), Ok(()));
+        Ok(())
     }
 
     #[test]
-    fn changed_message_fails() {
-        let alice = Wallet::generate();
+    fn changed_message_fails() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = Wallet::generate()?;
         let signature = alice.sign(b"pay bob 10");
         assert_eq!(
             verify(&alice.address(), b"pay bob 99", &signature),
             Err(KeyError::VerificationFailed)
         );
+        Ok(())
     }
 
     #[test]
-    fn someone_elses_key_fails() {
-        let alice = Wallet::generate();
-        let bob = Wallet::generate();
+    fn someone_elses_key_fails() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = Wallet::generate()?;
+        let bob = Wallet::generate()?;
         let signature = alice.sign(b"pay bob 10");
         assert_eq!(
             verify(&bob.address(), b"pay bob 10", &signature),
             Err(KeyError::VerificationFailed)
         );
+        Ok(())
     }
 
     #[test]
-    fn secret_round_trip() {
-        let wallet = Wallet::generate();
-        let restored = Wallet::from_secret_hex(&wallet.secret_hex()).unwrap();
+    fn secret_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let wallet = Wallet::generate()?;
+        let restored = Wallet::from_secret_hex(&wallet.secret_hex())?;
         assert_eq!(restored.address(), wallet.address());
         assert!(Wallet::from_secret_hex("xyz").is_err());
+        Ok(())
     }
 
     #[test]
-    fn rejects_malformed_input() {
-        let wallet = Wallet::generate();
+    fn rejects_malformed_input() -> Result<(), Box<dyn std::error::Error>> {
+        let wallet = Wallet::generate()?;
         assert!(is_address(&wallet.address()));
         assert!(!is_address("1234"));
         assert_eq!(
             verify(&wallet.address(), b"m", "zz"),
             Err(KeyError::BadSignatureFormat)
         );
+        Ok(())
     }
 }

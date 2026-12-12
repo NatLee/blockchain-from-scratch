@@ -19,10 +19,10 @@ fn print_log(net: &Network, from: usize, start: u64) -> usize {
     net.log().len()
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 3 個節點排成一條線：0 — 1 — 2，訊息延遲 100 毫秒。
     let start = 1_700_000_000_000;
-    let mut net = Network::new(3, ChainParams::fixed_difficulty(8), 100, start);
+    let mut net = Network::new(3, ChainParams::fixed_difficulty(8), 100, start)?;
     net.connect(0, 1);
     net.connect(1, 2);
     net.run_until_idle(1_000);
@@ -31,13 +31,13 @@ fn main() {
     let seen = print_log(&net, 0, start);
 
     println!("\n== 節點 0 挖到一個區塊：一路傳到節點 2 ==");
-    net.mine(0);
+    net.mine(0)?;
     net.run_until_idle(1_000);
     let seen = print_log(&net, seen, start);
 
     println!("\n== 節點 0 的礦工轉 10 元給節點 2 的礦工：交易也是一路轉傳 ==");
-    let tx = Transaction::transfer(net.node(0).wallet(), &net.node(2).address(), 10, net.now());
-    net.submit(0, tx).expect("node 0 has the block reward");
+    let tx = Transaction::transfer(net.node(0).wallet(), &net.node(2).address(), 10, net.now())?;
+    net.submit(0, tx)?;
     net.run_until_idle(1_000);
     print_log(&net, seen, start);
     for (i, node) in net.nodes().iter().enumerate() {
@@ -48,4 +48,5 @@ fn main() {
         );
     }
     println!("總共送了 {} 則訊息", net.delivered());
+    Ok(())
 }

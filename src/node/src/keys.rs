@@ -23,7 +23,7 @@ pub fn load_or_create_chain_key(path: &Path) -> Result<ChainKey> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir).with_context(|| format!("無法建立資料夾 {}", dir.display()))?;
     }
-    let key = ChainKey::generate();
+    let key = ChainKey::generate()?;
     // 暫存檔的名稱要每次都不同（不同程序、同一個程序的不同執行緒都一樣）。
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let unique = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -79,34 +79,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn creates_once_then_reuses() {
-        let dir = tempfile::tempdir().unwrap();
+    fn creates_once_then_reuses() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("keys/chain-key.hex");
-        let first = load_or_create_chain_key(&path).unwrap();
-        let second = load_or_create_chain_key(&path).unwrap();
+        let first = load_or_create_chain_key(&path)?;
+        let second = load_or_create_chain_key(&path)?;
         assert_eq!(first.public_hex(), second.public_hex());
         // 暫存檔不會留下來。
-        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(dir.path().join("keys"))?.count(), 1);
+        Ok(())
     }
 
     #[test]
-    fn concurrent_starts_agree_on_one_key() {
-        let dir = tempfile::tempdir().unwrap();
+    fn concurrent_starts_agree_on_one_key() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("chain-key.hex");
         let keys: Vec<String> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..4)
-                .map(|_| scope.spawn(|| load_or_create_chain_key(&path).unwrap().public_hex()))
+                .map(|_| {
+                    scope.spawn(|| load_or_create_chain_key(&path).map(|key| key.public_hex()))
+                })
                 .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        assert!(keys.iter().all(|k| *k == keys[0]), "{keys:?}");
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| anyhow::anyhow!("key generation thread failed"))?
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        assert_eq!(keys.len(), 4);
+        assert!(keys.windows(2).all(|pair| pair[0] == pair[1]), "{keys:?}");
+        Ok(())
     }
 
     #[test]
-    fn rejects_a_corrupt_file() {
-        let dir = tempfile::tempdir().unwrap();
+    fn rejects_a_corrupt_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("chain-key.hex");
-        fs::write(&path, "not a key").unwrap();
+        fs::write(&path, "not a key")?;
         assert!(load_or_create_chain_key(&path).is_err());
+        Ok(())
     }
 }

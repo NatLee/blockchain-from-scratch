@@ -32,7 +32,7 @@ impl Mempool {
     ///
     /// `tx: Transaction` 會被搬進 mempool（所有權轉移）；檢查失敗時交易就被丟掉了。
     pub fn add(&mut self, tx: Transaction, ledger: &Ledger) -> Result<Added, TxError> {
-        let id = tx.id();
+        let id = tx.id()?;
         if self.ids.contains(&id) || ledger.contains(&id) {
             return Ok(Added::AlreadyKnown);
         }
@@ -88,28 +88,28 @@ mod tests {
     use crate::wallet::Wallet;
 
     /// 給 `owner` 50 元的帳本（挖一個區塊拿出塊獎勵）。
-    fn ledger_with_reward(owner: &Wallet) -> Ledger {
+    fn ledger_with_reward(owner: &Wallet) -> Result<Ledger, Box<dyn std::error::Error>> {
         let params = ChainParams::fixed_difficulty(0);
-        let mut chain: Blockchain<Vec<Transaction>> = Blockchain::new(params.clone());
+        let mut chain: Blockchain<Vec<Transaction>> = Blockchain::new(params.clone())?;
         let data = vec![Transaction::coinbase(
             &owner.address(),
             params.block_reward,
             1,
         )];
-        let (block, _) = mine(chain.next_block(1_700_000_000_000, data));
-        chain.push(block).unwrap();
-        Ledger::from_blocks(chain.blocks(), &params).unwrap()
+        let (block, _) = mine(chain.next_block(1_700_000_000_000, data)?);
+        chain.push(block)?;
+        Ok(Ledger::from_blocks(chain.blocks(), &params)?)
     }
 
     #[test]
-    fn pending_transactions_count_against_the_balance() {
-        let alice = Wallet::generate();
-        let bob = Wallet::generate();
-        let ledger = ledger_with_reward(&alice);
+    fn pending_transactions_count_against_the_balance() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = Wallet::generate()?;
+        let bob = Wallet::generate()?;
+        let ledger = ledger_with_reward(&alice)?;
         let mut pool = Mempool::default();
 
-        let first = Transaction::transfer(&alice, &bob.address(), 40, 1);
-        let second = Transaction::transfer(&alice, &bob.address(), 40, 2);
+        let first = Transaction::transfer(&alice, &bob.address(), 40, 1)?;
+        let second = Transaction::transfer(&alice, &bob.address(), 40, 2)?;
         assert_eq!(pool.add(first, &ledger), Ok(Added::New));
         assert_eq!(
             pool.add(second, &ledger),
@@ -119,26 +119,29 @@ mod tests {
             })
         );
         assert_eq!(pool.len(), 1);
+        Ok(())
     }
 
     #[test]
-    fn duplicates_are_known_not_errors() {
-        let alice = Wallet::generate();
-        let ledger = ledger_with_reward(&alice);
+    fn duplicates_are_known_not_errors() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = Wallet::generate()?;
+        let ledger = ledger_with_reward(&alice)?;
         let mut pool = Mempool::default();
-        let tx = Transaction::transfer(&alice, &Wallet::generate().address(), 5, 1);
+        let tx = Transaction::transfer(&alice, &Wallet::generate()?.address(), 5, 1)?;
         assert_eq!(pool.add(tx.clone(), &ledger), Ok(Added::New));
         assert_eq!(pool.add(tx, &ledger), Ok(Added::AlreadyKnown));
+        Ok(())
     }
 
     #[test]
-    fn rebuild_drops_transactions_that_no_longer_fit() {
-        let alice = Wallet::generate();
-        let bob = Wallet::generate();
-        let rich = ledger_with_reward(&alice);
+    fn rebuild_drops_transactions_that_no_longer_fit() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = Wallet::generate()?;
+        let bob = Wallet::generate()?;
+        let rich = ledger_with_reward(&alice)?;
         let poor = Ledger::default();
-        let tx = Transaction::transfer(&alice, &bob.address(), 10, 1);
+        let tx = Transaction::transfer(&alice, &bob.address(), 10, 1)?;
         assert_eq!(Mempool::rebuild([tx.clone()], &rich).len(), 1);
         assert!(Mempool::rebuild([tx], &poor).is_empty());
+        Ok(())
     }
 }

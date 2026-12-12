@@ -14,7 +14,7 @@
 use std::collections::HashSet;
 
 use crate::block::Block;
-use crate::transaction::{Transaction, TxBlock};
+use crate::transaction::{Transaction, TxBlock, TxError};
 
 /// 兩條鏈從第幾個區塊開始不一樣（前面都一樣）。兩條鏈至少共用創世區塊，所以結果至少是 1。
 pub fn fork_point<D>(a: &[Block<D>], b: &[Block<D>]) -> usize {
@@ -30,19 +30,22 @@ pub fn prefers(candidate_work: u128, current_work: u128) -> bool {
 }
 
 /// 重組時，舊鏈被換掉的區塊裡、新鏈上沒有的交易（不含出塊獎勵）。這些要放回 mempool。
-pub fn orphaned_transactions(old: &[TxBlock], new: &[TxBlock]) -> Vec<Transaction> {
+pub fn orphaned_transactions(
+    old: &[TxBlock],
+    new: &[TxBlock],
+) -> Result<Vec<Transaction>, TxError> {
     let fork = fork_point(old, new);
     let kept: HashSet<String> = new[fork..]
         .iter()
         .flat_map(|block| block.data.iter().map(Transaction::id))
-        .collect();
-    old[fork..]
-        .iter()
-        .flat_map(|block| block.data.iter())
-        .filter(|tx| !matches!(tx, Transaction::Coinbase { .. }))
-        .filter(|tx| !kept.contains(&tx.id()))
-        .cloned()
-        .collect()
+        .collect::<Result<_, _>>()?;
+    let mut orphaned = Vec::new();
+    for tx in old[fork..].iter().flat_map(|block| &block.data) {
+        if !matches!(tx, Transaction::Coinbase { .. }) && !kept.contains(&tx.id()?) {
+            orphaned.push(tx.clone());
+        }
+    }
+    Ok(orphaned)
 }
 
 #[cfg(test)]
@@ -58,44 +61,47 @@ mod tests {
         miner: &Wallet,
         txs: Vec<Transaction>,
         time: u64,
-    ) {
-        let height = chain.latest().header.index + 1;
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let height = chain.latest()?.header.index + 1;
         let mut data = vec![Transaction::coinbase(
             &miner.address(),
             chain.params().block_reward,
             height,
         )];
         data.extend(txs);
-        let (block, _) = mine(chain.next_block(time, data));
-        chain.push(block).unwrap();
+        let (block, _) = mine(chain.next_block(time, data)?);
+        chain.push(block)?;
+        Ok(())
     }
 
     #[test]
-    fn finds_where_two_chains_split() {
+    fn finds_where_two_chains_split() -> Result<(), Box<dyn std::error::Error>> {
         let params = ChainParams::fixed_difficulty(0);
-        let alice = Wallet::generate();
-        let bob = Wallet::generate();
-        let mut base = Blockchain::new(params);
-        extend(&mut base, &alice, vec![], 1_700_000_000_000);
+        let alice = Wallet::generate()?;
+        let bob = Wallet::generate()?;
+        let mut base = Blockchain::new(params)?;
+        extend(&mut base, &alice, vec![], 1_700_000_000_000)?;
 
         let mut a = base.clone();
         let mut b = base.clone();
-        extend(&mut a, &alice, vec![], 1_700_000_001_000);
-        extend(&mut b, &bob, vec![], 1_700_000_001_000);
+        extend(&mut a, &alice, vec![], 1_700_000_001_000)?;
+        extend(&mut b, &bob, vec![], 1_700_000_001_000)?;
         assert_eq!(fork_point(a.blocks(), b.blocks()), 2);
         assert_eq!(fork_point(a.blocks(), a.blocks()), 3);
+        Ok(())
     }
 
     #[test]
-    fn orphaned_transactions_skip_coinbase_and_ones_already_in_the_new_chain() {
+    fn orphaned_transactions_skip_coinbase_and_ones_already_in_the_new_chain()
+    -> Result<(), Box<dyn std::error::Error>> {
         let params = ChainParams::fixed_difficulty(0);
-        let alice = Wallet::generate();
-        let bob = Wallet::generate();
-        let mut base = Blockchain::new(params);
-        extend(&mut base, &alice, vec![], 1_700_000_000_000);
+        let alice = Wallet::generate()?;
+        let bob = Wallet::generate()?;
+        let mut base = Blockchain::new(params)?;
+        extend(&mut base, &alice, vec![], 1_700_000_000_000)?;
 
-        let shared = Transaction::transfer(&alice, &bob.address(), 5, 1);
-        let only_old = Transaction::transfer(&alice, &bob.address(), 7, 2);
+        let shared = Transaction::transfer(&alice, &bob.address(), 5, 1)?;
+        let only_old = Transaction::transfer(&alice, &bob.address(), 7, 2)?;
         let mut old = base.clone();
         let mut new = base.clone();
         extend(
@@ -103,13 +109,14 @@ mod tests {
             &alice,
             vec![shared.clone(), only_old.clone()],
             1_700_000_001_000,
-        );
-        extend(&mut new, &bob, vec![shared], 1_700_000_001_000);
+        )?;
+        extend(&mut new, &bob, vec![shared], 1_700_000_001_000)?;
 
         assert_eq!(
-            orphaned_transactions(old.blocks(), new.blocks()),
+            orphaned_transactions(old.blocks(), new.blocks())?,
             vec![only_old]
         );
+        Ok(())
     }
 
     #[test]

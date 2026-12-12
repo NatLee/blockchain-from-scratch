@@ -112,13 +112,13 @@ $ cargo run --example ch05-signature
 
 <!-- solution -->
 ```rust
-pub fn redirect(tx: &Transaction, to: &str) -> Transaction {
+pub fn redirect(tx: &Transaction, to: &str) -> Option<Transaction> {
     let Transaction::Transfer(signed) = tx else {
-        panic!("only transfers have a recipient");
+        return None;
     };
     let mut forged = signed.clone();
     forged.body.to = to.to_string();
-    Transaction::Transfer(forged)
+    Some(Transaction::Transfer(forged))
 }
 ```
 

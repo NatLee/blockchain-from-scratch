@@ -42,7 +42,7 @@ pub fn mine<D>(mut block: Block<D>) -> (Block<D>, u64) {
             break hash;
         }
     };
-    let attempts = block.header.nonce.wrapping_sub(start) + 1;
+    let attempts = block.header.nonce.wrapping_sub(start).saturating_add(1);
     block.hash = hash;
     (block, attempts)
 }
@@ -74,8 +74,13 @@ pub fn next_difficulty<D>(blocks: &[Block<D>], params: &ChainParams) -> u32 {
     };
     // 下一個區塊的編號 = 現在有幾個區塊。
     let next_index = blocks.len();
-    let interval = params.adjustment_interval.max(1) as usize;
-    if !next_index.is_multiple_of(interval) || blocks.len() < interval + 2 {
+    let Ok(interval) = usize::try_from(params.adjustment_interval.max(1)) else {
+        return latest.header.difficulty;
+    };
+    if interval > blocks.len() - 2
+        || !next_index.is_multiple_of(interval)
+        || params.min_difficulty > params.max_difficulty
+    {
         return latest.header.difficulty;
     }
 
@@ -85,11 +90,13 @@ pub fn next_difficulty<D>(blocks: &[Block<D>], params: &ChainParams) -> u32 {
         .header
         .timestamp
         .saturating_sub(window_start.header.timestamp);
-    let expected = interval as u64 * params.target_block_time_ms;
+    // 使用較寬的整數計算時間窗口，避免外部參數在乘法時溢位。
+    let expected = interval as u128 * u128::from(params.target_block_time_ms);
+    let taken = u128::from(taken);
     let current = latest.header.difficulty;
     let adjusted = if taken < expected / 2 {
         current.saturating_add(1)
-    } else if taken > expected * 2 {
+    } else if taken > expected.saturating_mul(2) {
         current.saturating_sub(1)
     } else {
         current
@@ -103,18 +110,19 @@ mod tests {
     use crate::chain::Blockchain;
 
     #[test]
-    fn mined_block_meets_its_difficulty() {
-        let block = Block::new(1, "00".repeat(32), 1_700_000_000_000, 10, "x".to_string());
+    fn mined_block_meets_its_difficulty() -> Result<(), Box<dyn std::error::Error>> {
+        let block = Block::new(1, "00".repeat(32), 1_700_000_000_000, 10, "x".to_string())?;
         let (mined, attempts) = mine(block);
         assert!(meets_difficulty(&mined.hash, 10));
         assert_eq!(mined.hash, mined.header.compute_hash());
         assert!(attempts >= 1);
+        Ok(())
     }
 
     #[test]
-    fn try_mine_can_resume() {
+    fn try_mine_can_resume() -> Result<(), Box<dyn std::error::Error>> {
         let mut header =
-            Block::new(1, "00".repeat(32), 1_700_000_000_000, 12, "x".to_string()).header;
+            Block::new(1, "00".repeat(32), 1_700_000_000_000, 12, "x".to_string())?.header;
         let mut tries = 0;
         let hash = loop {
             tries += 1;
@@ -125,6 +133,7 @@ mod tests {
         assert!(tries >= 1);
         assert!(meets_difficulty(&hash, 12));
         assert_eq!(header.compute_hash(), hash);
+        Ok(())
     }
 
     #[test]
@@ -144,37 +153,57 @@ mod tests {
     }
 
     /// 用固定的出塊間隔挖 `count` 個區塊，回傳每個區塊的難度。
-    fn difficulties_with_gap(gap_ms: u64, count: usize) -> Vec<u32> {
-        let mut chain: Blockchain<String> = Blockchain::new(params());
+    fn difficulties_with_gap(
+        gap_ms: u64,
+        count: usize,
+    ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        let mut chain: Blockchain<String> = Blockchain::new(params())?;
         let mut time = 1_700_000_000_000;
         for _ in 0..count {
             time += gap_ms;
-            let (block, _) = mine(chain.next_block(time, String::new()));
-            chain.push(block).unwrap();
+            let (block, _) = mine(chain.next_block(time, String::new())?);
+            chain.push(block)?;
         }
-        chain.blocks()[1..]
+        Ok(chain.blocks()[1..]
             .iter()
             .map(|b| b.header.difficulty)
-            .collect()
+            .collect())
     }
 
     #[test]
-    fn fast_blocks_raise_difficulty() {
-        let d = difficulties_with_gap(100, 15);
+    fn extreme_adjustment_settings_do_not_overflow() -> Result<(), crate::chain::BlockError> {
+        let mut params = params();
+        let blocks = vec![Block::new(1, String::new(), 0, 4, String::new())?; 4];
+        params.adjustment_interval = u64::MAX;
+        assert_eq!(next_difficulty(&blocks, &params), 4);
+        params.adjustment_interval = 2;
+        params.target_block_time_ms = u64::MAX;
+        assert_eq!(next_difficulty(&blocks, &params), 5);
+        params.min_difficulty = params.max_difficulty + 1;
+        assert_eq!(next_difficulty(&blocks, &params), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn fast_blocks_raise_difficulty() -> Result<(), Box<dyn std::error::Error>> {
+        let d = difficulties_with_gap(100, 15)?;
         assert_eq!(d[0], 4);
-        assert_eq!(*d.last().unwrap(), 6, "{d:?}");
+        assert_eq!(d.last(), Some(&6), "{d:?}");
+        Ok(())
     }
 
     #[test]
-    fn slow_blocks_lower_difficulty_but_not_below_min() {
-        let d = difficulties_with_gap(10_000, 20);
-        assert_eq!(*d.last().unwrap(), 2, "{d:?}");
+    fn slow_blocks_lower_difficulty_but_not_below_min() -> Result<(), Box<dyn std::error::Error>> {
+        let d = difficulties_with_gap(10_000, 20)?;
+        assert_eq!(d.last(), Some(&2), "{d:?}");
+        Ok(())
     }
 
     #[test]
-    fn on_target_blocks_keep_difficulty() {
-        let d = difficulties_with_gap(1_000, 15);
+    fn on_target_blocks_keep_difficulty() -> Result<(), Box<dyn std::error::Error>> {
+        let d = difficulties_with_gap(1_000, 15)?;
         assert!(d.iter().all(|x| *x == 4), "{d:?}");
+        Ok(())
     }
 
     #[test]

@@ -93,20 +93,19 @@ $ cargo run --release --example ch04-pow
 
 <!-- solution -->
 ```rust
-pub fn average_attempts(difficulty: u32, samples: u64) -> f64 {
-    let total: u64 = (0..samples)
-        .map(|i| {
-            let block = Block::new(
-                1,
-                "00".repeat(32),
-                super::START + i,
-                difficulty,
-                i.to_string(),
-            );
-            mine(block).1
-        })
-        .sum();
-    total as f64 / samples as f64
+pub fn average_attempts(difficulty: u32, samples: u64) -> Result<f64, BlockError> {
+    let mut total = 0;
+    for i in 0..samples {
+        let block = Block::new(
+            1,
+            "00".repeat(32),
+            super::START + i,
+            difficulty,
+            i.to_string(),
+        )?;
+        total += mine(block).1;
+    }
+    Ok(total as f64 / samples as f64)
 }
 ```
 

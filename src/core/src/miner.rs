@@ -3,7 +3,7 @@
 //! 礦工從 mempool 拿交易，前面加一筆給自己的出塊獎勵，組成新區塊，再做工作量證明。
 //! 出塊獎勵就是礦工願意花電費挖礦的原因。
 
-use crate::chain::Blockchain;
+use crate::chain::{BlockError, Blockchain};
 use crate::mempool::Mempool;
 use crate::pow;
 use crate::transaction::{Transaction, TxBlock};
@@ -14,8 +14,8 @@ pub fn assemble(
     mempool: &Mempool,
     miner: &str,
     timestamp: u64,
-) -> TxBlock {
-    let height = chain.latest().header.index + 1;
+) -> Result<TxBlock, BlockError> {
+    let height = u64::try_from(chain.len()).map_err(|_| BlockError::IndexOverflow)?;
     let mut data = Vec::with_capacity(mempool.len() + 1);
     data.push(Transaction::coinbase(
         miner,
@@ -33,8 +33,8 @@ pub fn mine_next(
     mempool: &Mempool,
     miner: &str,
     timestamp: u64,
-) -> (TxBlock, u64) {
-    pow::mine(assemble(chain, mempool, miner, timestamp))
+) -> Result<(TxBlock, u64), BlockError> {
+    Ok(pow::mine(assemble(chain, mempool, miner, timestamp)?))
 }
 
 #[cfg(test)]
@@ -45,11 +45,12 @@ mod tests {
     use crate::wallet::Wallet;
 
     #[test]
-    fn mined_block_pays_the_miner_and_includes_the_pool() {
+    fn mined_block_pays_the_miner_and_includes_the_pool() -> Result<(), Box<dyn std::error::Error>>
+    {
         let params = ChainParams::fixed_difficulty(4);
-        let alice = Wallet::generate();
-        let bob = Wallet::generate();
-        let mut chain = Blockchain::new(params.clone());
+        let alice = Wallet::generate()?;
+        let bob = Wallet::generate()?;
+        let mut chain = Blockchain::new(params.clone())?;
 
         // Alice 先挖一個區塊拿 50 元。
         let (block, _) = mine_next(
@@ -57,24 +58,24 @@ mod tests {
             &Mempool::default(),
             &alice.address(),
             1_700_000_000_000,
-        );
-        chain.push(block).unwrap();
-        let ledger = Ledger::from_blocks(chain.blocks(), &params).unwrap();
+        )?;
+        chain.push(block)?;
+        let ledger = Ledger::from_blocks(chain.blocks(), &params)?;
 
         // 轉 20 元給 Bob，由 Bob 挖下一個區塊。
         let mut pool = Mempool::default();
         pool.add(
-            Transaction::transfer(&alice, &bob.address(), 20, 1),
+            Transaction::transfer(&alice, &bob.address(), 20, 1)?,
             &ledger,
-        )
-        .unwrap();
-        let (block, attempts) = mine_next(&chain, &pool, &bob.address(), 1_700_000_001_000);
+        )?;
+        let (block, attempts) = mine_next(&chain, &pool, &bob.address(), 1_700_000_001_000)?;
         assert!(attempts >= 1);
         assert_eq!(block.data.len(), 2);
-        chain.push(block).unwrap();
+        chain.push(block)?;
 
-        let ledger = Ledger::from_blocks(chain.blocks(), &params).unwrap();
+        let ledger = Ledger::from_blocks(chain.blocks(), &params)?;
         assert_eq!(ledger.balance(&alice.address()), 30);
         assert_eq!(ledger.balance(&bob.address()), 70);
+        Ok(())
     }
 }

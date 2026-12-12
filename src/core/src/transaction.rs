@@ -21,6 +21,8 @@ pub type TxBlock = Block<Vec<Transaction>>;
 /// 交易為什麼不能接受。
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TxError {
+    #[error("無法將交易序列化為 JSON")]
+    Encoding,
     #[error("簽章不對：內容被改過，或不是這把公鑰簽的")]
     BadSignature,
     #[error("餘額不足：有 {balance}，要轉 {amount}")]
@@ -47,26 +49,26 @@ pub struct Signed<T> {
 }
 
 /// 要簽章的 bytes：內容的 JSON。struct 轉 JSON 時欄位順序固定，所以簽的人和驗的人算出同樣的 bytes。
-pub fn signing_bytes<T: Serialize>(body: &T) -> Vec<u8> {
-    serde_json::to_vec(body).expect("transaction bodies always serialize to JSON")
+pub fn signing_bytes<T: Serialize>(body: &T) -> Result<Vec<u8>, TxError> {
+    serde_json::to_vec(body).map_err(|_| TxError::Encoding)
 }
 
 impl<T: Serialize> Signed<T> {
     /// 用錢包簽 `body`。
-    pub fn sign(body: T, wallet: &Wallet) -> Self {
-        let signature = wallet.sign(&signing_bytes(&body));
-        Signed {
+    pub fn sign(body: T, wallet: &Wallet) -> Result<Self, TxError> {
+        let signature = wallet.sign(&signing_bytes(&body)?);
+        Ok(Signed {
             body,
             public_key: wallet.address(),
             signature,
-        }
+        })
     }
 
     /// 驗證簽章。
     pub fn verify(&self) -> Result<(), TxError> {
         wallet::verify(
             &self.public_key,
-            &signing_bytes(&self.body),
+            &signing_bytes(&self.body)?,
             &self.signature,
         )
         .map_err(|_| TxError::BadSignature)
@@ -100,15 +102,16 @@ pub enum Transaction {
 
 impl Transaction {
     /// 簽一筆轉帳。
-    pub fn transfer(from: &Wallet, to: &str, amount: u64, timestamp: u64) -> Self {
-        Transaction::Transfer(Signed::sign(
+    pub fn transfer(from: &Wallet, to: &str, amount: u64, timestamp: u64) -> Result<Self, TxError> {
+        Signed::sign(
             Transfer {
                 to: to.to_string(),
                 amount,
                 timestamp,
             },
             from,
-        ))
+        )
+        .map(Transaction::Transfer)
     }
 
     /// 出塊獎勵。`height` 是區塊編號，讓每個區塊的獎勵交易編號都不一樣。
@@ -121,8 +124,8 @@ impl Transaction {
     }
 
     /// 交易編號：整筆交易（含簽章）的 SHA-256。
-    pub fn id(&self) -> String {
-        sha256_hex(&signing_bytes(self))
+    pub fn id(&self) -> Result<String, TxError> {
+        Ok(sha256_hex(&signing_bytes(self)?))
     }
 
     /// 發起人的地址；出塊獎勵沒有發起人。
@@ -149,20 +152,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn signed_transfer_verifies() {
-        let alice = Wallet::generate();
-        let bob = Wallet::generate();
-        let tx = Transaction::transfer(&alice, &bob.address(), 10, 1);
-        assert_eq!(tx.verify_signature(), Ok(()));
-        assert_eq!(tx.sender(), Some(alice.address().as_str()));
+    fn refuses_to_sign_data_that_json_cannot_encode() -> Result<(), wallet::KeyError> {
+        let wallet = Wallet::generate()?;
+        let data = std::collections::BTreeMap::from([((1, 2), "invalid key")]);
+        assert_eq!(Signed::sign(data, &wallet), Err(TxError::Encoding));
+        Ok(())
     }
 
     #[test]
-    fn changing_the_amount_breaks_the_signature() {
-        let alice = Wallet::generate();
-        let bob = Wallet::generate();
+    fn signed_transfer_verifies() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = Wallet::generate()?;
+        let bob = Wallet::generate()?;
+        let tx = Transaction::transfer(&alice, &bob.address(), 10, 1)?;
+        assert_eq!(tx.verify_signature(), Ok(()));
+        assert_eq!(tx.sender(), Some(alice.address().as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn changing_the_amount_breaks_the_signature() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = Wallet::generate()?;
+        let bob = Wallet::generate()?;
         let Transaction::Transfer(mut signed) =
-            Transaction::transfer(&alice, &bob.address(), 10, 1)
+            Transaction::transfer(&alice, &bob.address(), 10, 1)?
         else {
             unreachable!()
         };
@@ -171,14 +183,15 @@ mod tests {
             Transaction::Transfer(signed).verify_signature(),
             Err(TxError::BadSignature)
         );
+        Ok(())
     }
 
     #[test]
-    fn pretending_to_be_someone_else_fails() {
-        let alice = Wallet::generate();
-        let mallory = Wallet::generate();
+    fn pretending_to_be_someone_else_fails() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = Wallet::generate()?;
+        let mallory = Wallet::generate()?;
         let Transaction::Transfer(mut signed) =
-            Transaction::transfer(&mallory, &mallory.address(), 10, 1)
+            Transaction::transfer(&mallory, &mallory.address(), 10, 1)?
         else {
             unreachable!()
         };
@@ -188,18 +201,20 @@ mod tests {
             Transaction::Transfer(signed).verify_signature(),
             Err(TxError::BadSignature)
         );
+        Ok(())
     }
 
     #[test]
-    fn ids_differ_by_content_and_json_has_a_type_tag() {
-        let alice = Wallet::generate();
-        let a = Transaction::transfer(&alice, &alice.address(), 1, 1);
-        let b = Transaction::transfer(&alice, &alice.address(), 1, 2);
-        assert_ne!(a.id(), b.id());
-        let json = serde_json::to_value(&a).unwrap();
+    fn ids_differ_by_content_and_json_has_a_type_tag() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = Wallet::generate()?;
+        let a = Transaction::transfer(&alice, &alice.address(), 1, 1)?;
+        let b = Transaction::transfer(&alice, &alice.address(), 1, 2)?;
+        assert_ne!(a.id()?, b.id()?);
+        let json = serde_json::to_value(&a)?;
         assert_eq!(json["type"], "transfer");
         assert_eq!(json["body"]["amount"], 1);
-        let back: Transaction = serde_json::from_value(json).unwrap();
+        let back: Transaction = serde_json::from_value(json)?;
         assert_eq!(back, a);
+        Ok(())
     }
 }

@@ -27,14 +27,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // 節點啟動時產生鏈的金鑰；兩個單位各有自己的簽章金鑰。
-    let chain_key = ChainKey::generate();
+    let chain_key = ChainKey::generate()?;
     let mut node = Node::new(
         ChainParams::fixed_difficulty(12),
-        Wallet::generate(),
+        Wallet::generate()?,
         Some(chain_key.clone()),
-    );
-    let america = Wallet::generate();
-    let china = Wallet::generate();
+    )?;
+    let america = Wallet::generate()?;
+    let china = Wallet::generate()?;
     println!("鏈的公鑰（GET /getPublicKey）：{}", chain_key.public_hex());
 
     println!("\n== 1–3. 客戶端：壓縮、用鏈的公鑰加密、用單位的私鑰簽章 ==");

@@ -46,7 +46,7 @@ flowchart LR
 礦工組區塊（`miner::assemble`）：
 
 ```rust
-let height = chain.latest().header.index + 1;
+let height = u64::try_from(chain.len()).map_err(|_| BlockError::IndexOverflow)?;
 let mut data = Vec::with_capacity(mempool.len() + 1);
 data.push(Transaction::coinbase(miner, chain.params().block_reward, height));
 data.extend(mempool.transactions().iter().cloned());
@@ -95,8 +95,8 @@ pub fn assemble_limited(
     miner: &str,
     timestamp: u64,
     max: usize,
-) -> TxBlock {
-    let height = chain.latest().header.index + 1;
+) -> Result<TxBlock, BlockError> {
+    let height = u64::try_from(chain.len()).map_err(|_| BlockError::IndexOverflow)?;
     let mut data = vec![Transaction::coinbase(
         miner,
         chain.params().block_reward,

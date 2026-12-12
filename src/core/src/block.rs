@@ -11,6 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::chain::BlockError;
 use crate::hash::sha256_hex;
 
 /// 創世區塊的時間：2018-06-22 02:13:17（UTC+8），也就是原本專案第一個 commit 的時間。
@@ -78,9 +79,9 @@ pub struct Block<D> {
 /// 內容的雜湊：把內容轉成 JSON，再算 SHA-256。
 ///
 /// Rust 的 struct 轉 JSON 時欄位順序固定，所以同樣的內容一定得到同樣的雜湊。
-pub fn data_hash<D: Serialize>(data: &D) -> String {
-    let json = serde_json::to_vec(data).expect("block data always serializes to JSON");
-    sha256_hex(&json)
+pub fn data_hash<D: Serialize>(data: &D) -> Result<String, BlockError> {
+    let json = serde_json::to_vec(data).map_err(|_| BlockError::Encoding)?;
+    Ok(sha256_hex(&json))
 }
 
 impl<D: Serialize> Block<D> {
@@ -94,21 +95,21 @@ impl<D: Serialize> Block<D> {
         timestamp: u64,
         difficulty: u32,
         data: D,
-    ) -> Self {
+    ) -> Result<Self, BlockError> {
         let header = Header {
             index,
             previous_hash,
             timestamp,
-            data_hash: data_hash(&data),
+            data_hash: data_hash(&data)?,
             difficulty,
             nonce: 0,
         };
         let hash = header.compute_hash();
-        Block { header, hash, data }
+        Ok(Block { header, hash, data })
     }
 
     /// 創世區塊：每個節點都用同一個，所以全部欄位都是固定的。
-    pub fn genesis(data: D) -> Self {
+    pub fn genesis(data: D) -> Result<Self, BlockError> {
         Self::new(
             0,
             GENESIS_PREVIOUS_HASH.to_string(),
@@ -121,9 +122,10 @@ impl<D: Serialize> Block<D> {
     /// 內容或標頭改過之後，重新算 `data_hash` 和 `hash`。
     ///
     /// `&mut self` 是「可變借用」：函式可以改這個區塊，但不會拿走它。
-    pub fn rehash(&mut self) {
-        self.header.data_hash = data_hash(&self.data);
+    pub fn rehash(&mut self) -> Result<(), BlockError> {
+        self.header.data_hash = data_hash(&self.data)?;
         self.hash = self.header.compute_hash();
+        Ok(())
     }
 }
 
@@ -132,14 +134,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hash_covers_every_header_field() {
+    fn failed_serialization_leaves_existing_hashes_intact() -> Result<(), BlockError> {
+        // 空的 map 可以編碼，加入 tuple 鍵後就無法表示成 JSON 物件。
+        let mut block = Block::genesis(std::collections::BTreeMap::new())?;
+        let original = (block.header.data_hash.clone(), block.hash.clone());
+        block.data.insert((1, 2), "invalid key");
+        assert_eq!(block.rehash(), Err(BlockError::Encoding));
+        assert_eq!((block.header.data_hash, block.hash), original);
+        Ok(())
+    }
+
+    #[test]
+    fn hash_covers_every_header_field() -> Result<(), Box<dyn std::error::Error>> {
         let block = Block::new(
             1,
             "ab".repeat(32),
             1_700_000_000_000,
             0,
             "hello".to_string(),
-        );
+        )?;
         let original = block.hash.clone();
 
         let mut changed = block.clone();
@@ -149,39 +162,46 @@ mod tests {
         let mut changed = block.clone();
         changed.header.timestamp += 1;
         assert_ne!(changed.header.compute_hash(), original);
+        Ok(())
     }
 
     #[test]
-    fn changing_data_changes_data_hash_and_block_hash() {
+    fn changing_data_changes_data_hash_and_block_hash() -> Result<(), Box<dyn std::error::Error>> {
         let mut block = Block::new(
             1,
             "ab".repeat(32),
             1_700_000_000_000,
             0,
             "hello".to_string(),
-        );
+        )?;
         let before = block.clone();
         block.data = "hellp".to_string();
-        block.rehash();
+        block.rehash()?;
         assert_ne!(block.header.data_hash, before.header.data_hash);
         assert_ne!(block.hash, before.hash);
+        Ok(())
     }
 
     #[test]
-    fn genesis_is_deterministic() {
-        assert_eq!(Block::genesis(String::new()), Block::genesis(String::new()));
-        let genesis = Block::genesis(String::new());
+    fn genesis_is_deterministic() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            Block::genesis(String::new())?,
+            Block::genesis(String::new())?
+        );
+        let genesis = Block::genesis(String::new())?;
         assert_eq!(genesis.header.index, 0);
         assert_eq!(genesis.header.previous_hash, GENESIS_PREVIOUS_HASH);
+        Ok(())
     }
 
     #[test]
-    fn json_has_flat_header_fields() {
-        let block = Block::genesis(String::new());
-        let json = serde_json::to_value(&block).unwrap();
+    fn json_has_flat_header_fields() -> Result<(), Box<dyn std::error::Error>> {
+        let block = Block::genesis(String::new())?;
+        let json = serde_json::to_value(&block)?;
         assert_eq!(json["index"], 0);
         assert_eq!(json["previousHash"], GENESIS_PREVIOUS_HASH);
-        let back: Block<String> = serde_json::from_value(json).unwrap();
+        let back: Block<String> = serde_json::from_value(json)?;
         assert_eq!(back, block);
+        Ok(())
     }
 }

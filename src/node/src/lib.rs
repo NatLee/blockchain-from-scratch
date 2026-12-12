@@ -56,14 +56,14 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(params: ChainParams, chain_key: ChainKey) -> Arc<Self> {
-        let wallet = Wallet::generate();
+    pub fn new(params: ChainParams, chain_key: ChainKey) -> Result<Arc<Self>> {
+        let wallet = Wallet::generate()?;
         tracing::info!("礦工地址（出塊獎勵會給這個地址）：{}", wallet.address());
-        Arc::new(AppState {
-            node: Mutex::new(Node::new(params, wallet, Some(chain_key))),
+        Ok(Arc::new(AppState {
+            node: Mutex::new(Node::new(params, wallet, Some(chain_key))?),
             peers: Mutex::new(BTreeMap::new()),
             next_peer_id: AtomicU64::new(1),
-        })
+        }))
     }
 
     /// 鎖住節點做一件事，做完把節點產生的事件寫到 log。
@@ -124,7 +124,13 @@ impl AppState {
                 ),
                 Outbound::Broadcast(message) => (peers.values().collect(), message),
             };
-            let text = serde_json::to_string(&message).expect("messages serialize to JSON");
+            let text = match serde_json::to_string(&message) {
+                Ok(text) => text,
+                Err(error) => {
+                    tracing::error!("無法編碼節點訊息：{error}");
+                    continue;
+                }
+            };
             for peer in targets {
                 // 送不出去代表那條連線正在關閉，等它自己從清單移除就好。
                 let _ = peer.sender.send(text.clone());
@@ -136,7 +142,7 @@ impl AppState {
 /// 啟動節點：產生或讀取金鑰、開始聽 HTTP 和 websocket、連到 `PEERS`。
 pub async fn run(config: Config) -> Result<()> {
     let chain_key = keys::load_or_create_chain_key(&config.chain_key_file)?;
-    let state = AppState::new(config.params.clone(), chain_key);
+    let state = AppState::new(config.params.clone(), chain_key)?;
     let listener = TcpListener::bind(config.listen).await?;
     tracing::info!(
         "節點在 http://{} 上線（websocket 也是同一個 port）",

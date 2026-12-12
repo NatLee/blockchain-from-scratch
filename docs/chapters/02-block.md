@@ -86,13 +86,13 @@ $ cargo run --example ch02-block
 
 <!-- solution -->
 ```rust
-pub fn order_matters() -> bool {
+pub fn order_matters() -> Result<bool, BlockError> {
     let ab = vec![
         "Alice pays Bob 10".to_string(),
         "Bob pays Carol 5".to_string(),
     ];
     let ba = vec![ab[1].clone(), ab[0].clone()];
-    data_hash(&ab) != data_hash(&ba)
+    Ok(data_hash(&ab)? != data_hash(&ba)?)
 }
 ```
 
@@ -107,15 +107,15 @@ pub fn order_matters() -> bool {
 
 <!-- solution -->
 ```rust
-pub fn one_millisecond_difference() -> u32 {
-    let a = Block::new(1, "00".repeat(32), super::START, 0, "data".to_string());
+pub fn one_millisecond_difference() -> Result<u32, Box<dyn std::error::Error>> {
+    let a = Block::new(1, "00".repeat(32), super::START, 0, "data".to_string())?;
     let mut b = a.clone();
     b.header.timestamp += 1;
-    b.rehash();
-    bit_difference(
-        &hex::decode(&a.hash).unwrap(),
-        &hex::decode(&b.hash).unwrap(),
-    )
+    b.rehash()?;
+    Ok(bit_difference(
+        &hex::decode(&a.hash)?,
+        &hex::decode(&b.hash)?,
+    ))
 }
 ```
 

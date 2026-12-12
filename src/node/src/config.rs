@@ -97,25 +97,26 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_the_original_node() {
-        let c = config(&[]).unwrap();
+    fn defaults_match_the_original_node() -> Result<()> {
+        let c = config(&[])?;
         assert_eq!(c.listen.port(), 3001);
         assert!(c.peers.is_empty());
         assert_eq!(c.chain_key_file, PathBuf::from(DEFAULT_CHAIN_KEY_FILE));
+        Ok(())
     }
 
     #[test]
-    fn reads_port_peers_and_difficulty() {
+    fn reads_port_peers_and_difficulty() -> Result<()> {
         let c = config(&[
             ("PORT", "3002"),
             ("PEERS", "ws://localhost:3001, ws://localhost:3003,"),
             ("INITIAL_DIFFICULTY", "4"),
-        ])
-        .unwrap();
+        ])?;
         assert_eq!(c.listen.port(), 3002);
         assert_eq!(c.peers, vec!["ws://localhost:3001", "ws://localhost:3003"]);
         assert_eq!(c.params.initial_difficulty, 4);
         assert_eq!(c.params.min_difficulty, 4);
+        Ok(())
     }
 
     #[test]

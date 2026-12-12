@@ -57,7 +57,11 @@ impl Ledger {
 
     /// 檢查一筆一般交易（不是出塊獎勵）能不能套用在目前的狀態上。
     pub fn check(&self, tx: &Transaction) -> Result<(), TxError> {
-        if self.contains(&tx.id()) {
+        self.check_with_id(tx, &tx.id()?)
+    }
+
+    fn check_with_id(&self, tx: &Transaction, id: &str) -> Result<(), TxError> {
+        if self.contains(id) {
             return Err(TxError::Duplicate);
         }
         match tx {
@@ -89,8 +93,9 @@ impl Ledger {
 
     /// 檢查後套用一筆一般交易。
     pub fn apply(&mut self, tx: &Transaction) -> Result<(), TxError> {
-        self.check(tx)?;
-        self.apply_unchecked(tx);
+        let id = tx.id()?;
+        self.check_with_id(tx, &id)?;
+        self.apply_unchecked(tx, id);
         Ok(())
     }
 
@@ -116,7 +121,12 @@ impl Ledger {
                 if *amount == params.block_reward && *height == index && is_address(to) => {}
             _ => return Err(bad_coinbase),
         }
-        self.apply_unchecked(first);
+        let id = first.id().map_err(|error| LedgerError::BadTransaction {
+            index,
+            position: 0,
+            error,
+        })?;
+        self.apply_unchecked(first, id);
         for (i, tx) in rest.iter().enumerate() {
             self.apply(tx)
                 .map_err(|error| LedgerError::BadTransaction {
@@ -128,7 +138,7 @@ impl Ledger {
         Ok(())
     }
 
-    fn apply_unchecked(&mut self, tx: &Transaction) {
+    fn apply_unchecked(&mut self, tx: &Transaction, id: String) {
         match tx {
             Transaction::Coinbase { to, amount, .. } => self.credit(to, *amount),
             Transaction::Transfer(signed) => {
@@ -140,7 +150,7 @@ impl Ledger {
             // 檔案存證不動到餘額。
             Transaction::File(_) => {}
         }
-        self.seen.insert(tx.id());
+        self.seen.insert(id);
     }
 
     fn credit(&mut self, address: &str, amount: u64) {
@@ -160,41 +170,47 @@ mod tests {
         ChainParams::fixed_difficulty(0)
     }
 
-    fn mine_block(chain: &mut Blockchain<Vec<Transaction>>, miner: &Wallet, txs: Vec<Transaction>) {
-        let height = chain.latest().header.index + 1;
+    fn mine_block(
+        chain: &mut Blockchain<Vec<Transaction>>,
+        miner: &Wallet,
+        txs: Vec<Transaction>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let height = chain.latest()?.header.index + 1;
         let mut data = vec![Transaction::coinbase(
             &miner.address(),
             chain.params().block_reward,
             height,
         )];
         data.extend(txs);
-        let (block, _) = mine(chain.next_block(1_700_000_000_000 + height, data));
-        chain.push(block).unwrap();
+        let (block, _) = mine(chain.next_block(1_700_000_000_000 + height, data)?);
+        chain.push(block)?;
+        Ok(())
     }
 
     #[test]
-    fn balances_come_from_replaying_the_chain() {
-        let alice = Wallet::generate();
-        let bob = Wallet::generate();
-        let mut chain = Blockchain::new(params());
-        mine_block(&mut chain, &alice, vec![]);
+    fn balances_come_from_replaying_the_chain() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = Wallet::generate()?;
+        let bob = Wallet::generate()?;
+        let mut chain = Blockchain::new(params())?;
+        mine_block(&mut chain, &alice, vec![])?;
         mine_block(
             &mut chain,
             &bob,
-            vec![Transaction::transfer(&alice, &bob.address(), 30, 1)],
-        );
+            vec![Transaction::transfer(&alice, &bob.address(), 30, 1)?],
+        )?;
 
-        let ledger = Ledger::from_blocks(chain.blocks(), chain.params()).unwrap();
+        let ledger = Ledger::from_blocks(chain.blocks(), chain.params())?;
         assert_eq!(ledger.balance(&alice.address()), 20);
         assert_eq!(ledger.balance(&bob.address()), 80);
+        Ok(())
     }
 
     #[test]
-    fn cannot_spend_more_than_you_have() {
-        let alice = Wallet::generate();
-        let bob = Wallet::generate();
+    fn cannot_spend_more_than_you_have() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = Wallet::generate()?;
+        let bob = Wallet::generate()?;
         let ledger = Ledger::default();
-        let tx = Transaction::transfer(&alice, &bob.address(), 1, 1);
+        let tx = Transaction::transfer(&alice, &bob.address(), 1, 1)?;
         assert_eq!(
             ledger.check(&tx),
             Err(TxError::InsufficientFunds {
@@ -202,56 +218,61 @@ mod tests {
                 amount: 1
             })
         );
+        Ok(())
     }
 
     #[test]
-    fn rejects_the_same_transaction_twice() {
-        let alice = Wallet::generate();
+    fn rejects_the_same_transaction_twice() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = Wallet::generate()?;
         let mut ledger = Ledger::default();
         ledger.credit(&alice.address(), 100);
-        let tx = Transaction::transfer(&alice, &Wallet::generate().address(), 10, 1);
-        ledger.apply(&tx).unwrap();
+        let tx = Transaction::transfer(&alice, &Wallet::generate()?.address(), 10, 1)?;
+        ledger.apply(&tx)?;
         assert_eq!(ledger.apply(&tx), Err(TxError::Duplicate));
+        Ok(())
     }
 
     #[test]
-    fn a_block_needs_exactly_the_right_reward_first() {
-        let miner = Wallet::generate();
+    fn a_block_needs_exactly_the_right_reward_first() -> Result<(), Box<dyn std::error::Error>> {
+        let miner = Wallet::generate()?;
         let p = params();
-        let mut chain: Blockchain<Vec<Transaction>> = Blockchain::new(p.clone());
+        let mut chain: Blockchain<Vec<Transaction>> = Blockchain::new(p.clone())?;
         let greedy = vec![Transaction::coinbase(
             &miner.address(),
             p.block_reward * 10,
             1,
         )];
-        let (block, _) = mine(chain.next_block(1_700_000_000_000, greedy));
-        chain.push(block).unwrap();
+        let (block, _) = mine(chain.next_block(1_700_000_000_000, greedy)?);
+        chain.push(block)?;
         assert_eq!(
-            Ledger::from_blocks(chain.blocks(), &p).unwrap_err(),
-            LedgerError::BadCoinbase {
+            Ledger::from_blocks(chain.blocks(), &p).err(),
+            Some(LedgerError::BadCoinbase {
                 index: 1,
                 reward: p.block_reward
-            }
+            })
         );
+        Ok(())
     }
 
     #[test]
-    fn coinbase_is_not_a_normal_transaction() {
-        let tx = Transaction::coinbase(&Wallet::generate().address(), 50, 1);
+    fn coinbase_is_not_a_normal_transaction() -> Result<(), Box<dyn std::error::Error>> {
+        let tx = Transaction::coinbase(&Wallet::generate()?.address(), 50, 1);
         assert_eq!(
             Ledger::default().check(&tx),
             Err(TxError::UnexpectedCoinbase)
         );
+        Ok(())
     }
 
     #[test]
-    fn rejects_zero_amount_and_bad_address() {
-        let alice = Wallet::generate();
+    fn rejects_zero_amount_and_bad_address() -> Result<(), Box<dyn std::error::Error>> {
+        let alice = Wallet::generate()?;
         let mut ledger = Ledger::default();
         ledger.credit(&alice.address(), 100);
-        let zero = Transaction::transfer(&alice, &alice.address(), 0, 1);
+        let zero = Transaction::transfer(&alice, &alice.address(), 0, 1)?;
         assert_eq!(ledger.check(&zero), Err(TxError::ZeroAmount));
-        let bad = Transaction::transfer(&alice, "not-an-address", 5, 1);
+        let bad = Transaction::transfer(&alice, "not-an-address", 5, 1)?;
         assert_eq!(ledger.check(&bad), Err(TxError::BadAddress));
+        Ok(())
     }
 }

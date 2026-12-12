@@ -9,21 +9,23 @@ fn repo_root() -> PathBuf {
 }
 
 /// 要檢查的 Markdown 檔：README、docs/ 底下的文件和各章。
-fn markdown_files() -> Vec<PathBuf> {
+fn markdown_files() -> std::io::Result<Vec<PathBuf>> {
     let root = repo_root();
     let mut files = vec![
         root.join("README.md"),
         root.join("docs/original-project.md"),
     ];
-    let mut chapters: Vec<PathBuf> = fs::read_dir(root.join("docs/chapters"))
-        .expect("docs/chapters exists")
-        .map(|entry| entry.expect("readable entry").path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "md"))
-        .collect();
+    let mut chapters = Vec::new();
+    for entry in fs::read_dir(root.join("docs/chapters"))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "md") {
+            chapters.push(path);
+        }
+    }
     chapters.sort();
     assert_eq!(chapters.len(), 9, "九章教材都要在");
     files.extend(chapters);
-    files
+    Ok(files)
 }
 
 /// 把程式碼的每一行去掉前後空白，方便比對（排版不同也算一樣）。
@@ -36,11 +38,11 @@ fn trimmed_lines(code: &str) -> Vec<String> {
 }
 
 #[test]
-fn solutions_in_the_docs_are_the_tested_ones() {
+fn solutions_in_the_docs_are_the_tested_ones() -> Result<(), Box<dyn std::error::Error>> {
     let tested = trimmed_lines(include_str!("exercises.rs"));
     let mut checked = 0;
-    for path in markdown_files() {
-        let text = fs::read_to_string(&path).unwrap();
+    for path in markdown_files()? {
+        let text = fs::read_to_string(&path)?;
         // 每個 `<!-- solution -->` 標記後面的 ```rust 區塊。
         for (_, rest) in text
             .match_indices("<!-- solution -->")
@@ -48,11 +50,12 @@ fn solutions_in_the_docs_are_the_tested_ones() {
         {
             let fence = rest
                 .find("```rust")
-                .expect("a rust block follows the marker");
+                .ok_or("missing Rust block after solution marker")?;
             // 從 ```rust 那一行的下一行開始（Windows 的換行也可以）。
-            let start = fence + rest[fence..].find('\n').expect("the fence line ends") + 1;
-            let end = start + rest[start..].find("```").expect("the rust block is closed");
+            let start = fence + rest[fence..].find('\n').ok_or("unterminated fence line")? + 1;
+            let end = start + rest[start..].find("```").ok_or("unclosed Rust block")?;
             let snippet = trimmed_lines(&rest[start..end]);
+            assert!(!snippet.is_empty(), "empty solution in {}", path.display());
             let found = tested
                 .windows(snippet.len())
                 .any(|window| window == snippet.as_slice());
@@ -66,13 +69,14 @@ fn solutions_in_the_docs_are_the_tested_ones() {
         }
     }
     assert!(checked >= 9, "至少每章一個解答，現在只有 {checked} 個");
+    Ok(())
 }
 
 #[test]
-fn every_example_mentioned_exists() {
+fn every_example_mentioned_exists() -> std::io::Result<()> {
     let root = repo_root();
-    for path in markdown_files() {
-        let text = fs::read_to_string(&path).unwrap();
+    for path in markdown_files()? {
+        let text = fs::read_to_string(&path)?;
         for (i, _) in text.match_indices("--example ") {
             let name: String = text[i + "--example ".len()..]
                 .chars()
@@ -91,13 +95,14 @@ fn every_example_mentioned_exists() {
             );
         }
     }
+    Ok(())
 }
 
 #[test]
-fn relative_links_point_to_real_files() {
-    for path in markdown_files() {
-        let text = fs::read_to_string(&path).unwrap();
-        let dir = path.parent().unwrap();
+fn relative_links_point_to_real_files() -> Result<(), Box<dyn std::error::Error>> {
+    for path in markdown_files()? {
+        let text = fs::read_to_string(&path)?;
+        let dir = path.parent().ok_or("no parent for Markdown path")?;
         for (i, _) in text.match_indices("](") {
             let target: String = text[i + 2..].chars().take_while(|c| *c != ')').collect();
             let target = target.split('#').next().unwrap_or_default();
@@ -111,4 +116,5 @@ fn relative_links_point_to_real_files() {
             );
         }
     }
+    Ok(())
 }

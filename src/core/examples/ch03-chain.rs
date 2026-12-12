@@ -21,18 +21,16 @@ fn show(title: &str, blocks: &[Block<String>], params: &ChainParams) {
     }
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 難度 0：這一章還沒有工作量證明。
     let params = ChainParams::fixed_difficulty(0);
-    let mut chain = Blockchain::new(params.clone());
+    let mut chain = Blockchain::new(params.clone())?;
     for (i, text) in ["Alice→Bob 10", "Bob→Carol 5", "Carol→Dave 1"]
         .iter()
         .enumerate()
     {
-        let block = chain.next_block(1_700_000_000_000 + i as u64, text.to_string());
-        chain
-            .push(block)
-            .expect("a block made by next_block always fits");
+        let block = chain.next_block(1_700_000_000_000 + i as u64, text.to_string())?;
+        chain.push(block)?;
     }
     show("一條正常的鏈", chain.blocks(), &params);
 
@@ -40,15 +38,16 @@ fn main() {
     tampered[1].data = "Alice→Bob 1000".to_string();
     show("偷改區塊 1 的內容", &tampered, &params);
 
-    tampered[1].rehash();
+    tampered[1].rehash()?;
     show("改完再重算區塊 1 的雜湊", &tampered, &params);
 
     for i in 2..tampered.len() {
         tampered[i].header.previous_hash = tampered[i - 1].hash.clone();
-        tampered[i].rehash();
+        tampered[i].rehash()?;
     }
     show("把後面的區塊也全部重算", &tampered, &params);
     println!(
         "\n全部又「正常」了！重算雜湊太便宜，擋不住改歷史。第 4 章的工作量證明就是來解決這件事的。"
     );
+    Ok(())
 }

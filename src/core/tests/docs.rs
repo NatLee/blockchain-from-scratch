@@ -11,20 +11,24 @@ fn repo_root() -> PathBuf {
 /// 要檢查的 Markdown 檔：README、docs/ 底下的文件和各章。
 fn markdown_files() -> std::io::Result<Vec<PathBuf>> {
     let root = repo_root();
-    let mut files = vec![
-        root.join("README.md"),
-        root.join("docs/original-project.md"),
-    ];
-    let mut chapters = Vec::new();
-    for entry in fs::read_dir(root.join("docs/chapters"))? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "md") {
-            chapters.push(path);
-        }
-    }
-    chapters.sort();
+    let mut files = vec![root.join("README.md")];
+    files.extend(markdown_in(&root.join("docs"))?);
+    let chapters = markdown_in(&root.join("docs/chapters"))?;
     assert_eq!(chapters.len(), 9, "九章教材都要在");
     files.extend(chapters);
+    Ok(files)
+}
+
+/// 一個資料夾裡（不含子資料夾）的 Markdown 檔，照檔名排序。
+fn markdown_in(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "md") {
+            files.push(path);
+        }
+    }
+    files.sort();
     Ok(files)
 }
 

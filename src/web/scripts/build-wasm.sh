@@ -4,7 +4,7 @@
 # 需要：Rust、wasm32 target（rustup target add wasm32-unknown-unknown），
 # 以及版本跟 Cargo.lock 裡的 wasm-bindgen 完全一樣的 wasm-bindgen-cli：
 #   cargo install wasm-bindgen-cli --locked --version <版本>
-# 沒有 Rust 的話，可以用 Docker 跑這支腳本，見 README 的「開發」段落。
+# 沒有 Rust 的話，可以用 Docker 跑這支腳本，見 docs/development.md 的「開發」段落。
 set -eu
 
 root=$(cd "$(dirname "$0")/../../.." && pwd)
